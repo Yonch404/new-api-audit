@@ -48,6 +48,43 @@ function renderDialog(models = ['gpt-5.4', 'claude-sonnet-4-6']) {
 }
 
 describe('CC Switch model selection', () => {
+  it('opens a Codex import link with Responses WebSocket enabled for the selected provider', async () => {
+    const open = vi.spyOn(window, 'open').mockReturnValue(null)
+    try {
+      localStorage.setItem(
+        'status',
+        JSON.stringify({ server_address: 'https://gateway.example/new-api/' })
+      )
+      renderDialog()
+      const user = userEvent.setup()
+      await user.click(screen.getByRole('radio', { name: 'Codex' }))
+      await user.click(screen.getByRole('combobox', { name: 'Primary Model' }))
+      await user.click(screen.getByRole('option', { name: 'gpt-5.4' }))
+      await user.click(screen.getByRole('button', { name: 'Open CC Switch' }))
+
+      expect(open).toHaveBeenCalledTimes(1)
+      const link = new URL(String(open.mock.calls[0][0]))
+      expect(link.protocol).toBe('ccswitch:')
+      const { searchParams } = link
+      expect(searchParams.get('app')).toBe('codex')
+      expect(searchParams.get('model')).toBe('gpt-5.4')
+      expect(searchParams.get('endpoint')).toBe(
+        'https://gateway.example/new-api/v1'
+      )
+      expect(searchParams.get('apiKey')).toBe('sk-test-only')
+      expect(searchParams.get('configFormat')).toBe('toml')
+      const [root, provider] = atob(searchParams.get('config') ?? '').split(
+        '[model_providers.custom]'
+      )
+      expect(root).toContain('model_provider = "custom"')
+      expect(provider).toContain('wire_api = "responses"')
+      expect(provider).toContain('supports_websockets = true')
+    } finally {
+      localStorage.removeItem('status')
+      open.mockRestore()
+    }
+  })
+
   it.each(['Claude', 'Codex', 'Gemini'])(
     'opens %s models outside the clipping dialog and keeps the dialog open after selection',
     async (app) => {

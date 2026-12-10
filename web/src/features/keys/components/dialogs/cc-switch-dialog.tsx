@@ -69,13 +69,14 @@ function getServerAddress(): string {
 }
 
 function buildCCSwitchURL(
-  app: string,
+  app: AppType,
   name: string,
   models: Record<string, string>,
   apiKey: string
 ): string {
   const serverAddress = getServerAddress()
-  const endpoint = app === 'codex' ? `${serverAddress}/v1` : serverAddress
+  const endpoint =
+    app === 'codex' ? `${serverAddress.replace(/\/+$/, '')}/v1` : serverAddress
   const params = new URLSearchParams()
   params.set('resource', 'provider')
   params.set('app', app)
@@ -84,6 +85,18 @@ function buildCCSwitchURL(
   params.set('apiKey', apiKey)
   for (const [k, v] of Object.entries(models)) {
     if (v) params.set(k, v)
+  }
+  if (app === 'codex') {
+    // CC Switch merges the endpoint, model, name and API key from the URL.
+    // Keep its default reasoning effort when supplying an inline config.
+    const config = `model_provider = "custom"
+model_reasoning_effort = "high"
+
+[model_providers.custom]
+wire_api = "responses"
+supports_websockets = true`
+    params.set('configFormat', 'toml')
+    params.set('config', btoa(config))
   }
   params.set('homepage', serverAddress)
   params.set('enabled', 'true')
