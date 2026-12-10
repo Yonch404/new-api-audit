@@ -3,7 +3,7 @@ package response_rewrite
 import (
 	"strings"
 
-	kitreasoning "github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
+	"github.com/QuantumNous/new-api/setting/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
 
 	"github.com/gin-gonic/gin"
@@ -89,12 +89,12 @@ func clientEffort(relayFormat types.RelayFormat, body []byte, model string) (str
 
 	switch relayFormat {
 	case types.RelayFormatOpenAI, types.RelayFormatOpenAIResponses, types.RelayFormatOpenAIResponsesCompaction:
-		effort, _ := kitreasoning.ParseOpenAIReasoningEffortFromModelSuffix(model)
+		effort, _ := reasoning.ParseOpenAIReasoningEffortFromModelSuffix(model)
 		if effort != "" {
 			return effort, true
 		}
 	case types.RelayFormatClaude:
-		_, effort, ok := kitreasoning.TrimEffortSuffix(model)
+		_, effort, ok := reasoning.TrimEffortSuffixWithSuffixes(model, reasoning.EffortSuffixes)
 		if ok && effort != "" {
 			return effort, true
 		}

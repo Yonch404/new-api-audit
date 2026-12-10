@@ -12,11 +12,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-var channelAffinityUsageCacheTestSeq atomic.Uint64
+var channelAffinityTestSeq atomic.Int64
 
-func uniqueChannelAffinityUsageCacheTestValue(t *testing.T, prefix string) string {
+func affinityTestKeys(t *testing.T) (string, string) {
 	t.Helper()
-	return fmt.Sprintf("%s_%s_%d", prefix, t.Name(), channelAffinityUsageCacheTestSeq.Add(1))
+	key := fmt.Sprintf("%s:%d", t.Name(), channelAffinityTestSeq.Add(1))
+	return key, key
 }
 
 func buildChannelAffinityStatsContextForTest(ruleName, usingGroup, keyFP string) *gin.Context {
@@ -33,9 +34,8 @@ func buildChannelAffinityStatsContextForTest(ruleName, usingGroup, keyFP string)
 }
 
 func TestObserveChannelAffinityUsageCacheByRelayFormat_ClaudeMode(t *testing.T) {
-	ruleName := uniqueChannelAffinityUsageCacheTestValue(t, "rule")
+	ruleName, keyFP := affinityTestKeys(t)
 	usingGroup := "default"
-	keyFP := uniqueChannelAffinityUsageCacheTestValue(t, "fp")
 	ctx := buildChannelAffinityStatsContextForTest(ruleName, usingGroup, keyFP)
 
 	usage := &dto.Usage{
@@ -60,9 +60,8 @@ func TestObserveChannelAffinityUsageCacheByRelayFormat_ClaudeMode(t *testing.T) 
 }
 
 func TestObserveChannelAffinityUsageCacheByRelayFormat_MixedMode(t *testing.T) {
-	ruleName := uniqueChannelAffinityUsageCacheTestValue(t, "rule")
+	ruleName, keyFP := affinityTestKeys(t)
 	usingGroup := "default"
-	keyFP := uniqueChannelAffinityUsageCacheTestValue(t, "fp")
 	ctx := buildChannelAffinityStatsContextForTest(ruleName, usingGroup, keyFP)
 
 	openAIUsage := &dto.Usage{
@@ -90,9 +89,8 @@ func TestObserveChannelAffinityUsageCacheByRelayFormat_MixedMode(t *testing.T) {
 }
 
 func TestObserveChannelAffinityUsageCacheByRelayFormat_UnsupportedModeKeepsEmpty(t *testing.T) {
-	ruleName := uniqueChannelAffinityUsageCacheTestValue(t, "rule")
+	ruleName, keyFP := affinityTestKeys(t)
 	usingGroup := "default"
-	keyFP := uniqueChannelAffinityUsageCacheTestValue(t, "fp")
 	ctx := buildChannelAffinityStatsContextForTest(ruleName, usingGroup, keyFP)
 
 	usage := &dto.Usage{

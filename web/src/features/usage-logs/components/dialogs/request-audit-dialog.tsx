@@ -41,7 +41,7 @@ import { ScrollArea } from '@/components/ui/scroll-area'
 import { Spinner } from '@/components/ui/spinner'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
-import { formatTimestampToDate } from '@/lib/format'
+import { formatNumber, formatTimestampToDate } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
 import { getRequestAuditPayloadByRequestId } from '../../api'
@@ -183,6 +183,36 @@ function getModelMappingValue(auditRecord: RequestAuditRecord, t: TFunction) {
 }
 
 type TFunction = (key: string, opts?: Record<string, unknown>) => string
+
+function getSocketOutcomeLabel(outcome: unknown, t: TFunction) {
+  switch (outcome) {
+    case 'completed':
+      return t('Completed')
+    case 'failed':
+      return t('Failed')
+    case 'incomplete':
+      return t('Incomplete')
+    case 'cancelled':
+    case 'canceled':
+      return t('Cancelled')
+    case 'error':
+      return t('Error')
+    case 'delivery_failed':
+      return t('Delivery failed')
+    case 'client_disconnected':
+      return t('Client disconnected')
+    case 'upstream_disconnected':
+      return t('Upstream disconnected')
+    case 'timeout':
+      return t('Request timed out')
+    case 'policy_closed':
+      return t('Closed by policy')
+    case 'plugin_rejected':
+      return t('Rejected by plugin')
+    default:
+      return t('Unknown')
+  }
+}
 
 function DetailRow({
   label,
@@ -391,6 +421,15 @@ export function RequestAuditDialog({
     queryKey: ['request-audit', 'payload', requestId, activePayloadSection],
     queryFn: () => fetchRequestAuditSection(requestId, activePayloadSection),
     enabled: open && requestId !== '',
+    retry: false,
+    staleTime: Infinity,
+  })
+  const isWebSocket = auditRecord?.route_group === 'responses_websocket'
+  const { data: socketTrace } = useQuery({
+    queryKey: ['request-audit', 'payload', requestId, 'trace'],
+    queryFn: () => fetchRequestAuditSection(requestId, 'trace'),
+    enabled: open && isWebSocket && requestId !== '',
+    select: (record) => record.trace as Record<string, unknown> | undefined,
     retry: false,
     staleTime: Infinity,
   })
@@ -670,6 +709,39 @@ export function RequestAuditDialog({
                       value={auditRecord.request_id}
                       mono
                     />
+                    {isWebSocket && socketTrace && (
+                      <>
+                        <DetailRow
+                          label={t('Connection ID')}
+                          value={String(
+                            socketTrace.connection_request_id ?? '-'
+                          )}
+                          mono
+                        />
+                        <DetailRow
+                          label={t('Response turn')}
+                          value={formatNumber(
+                            typeof socketTrace.turn === 'number'
+                              ? socketTrace.turn
+                              : undefined
+                          )}
+                        />
+                        <DetailRow
+                          label={t('Termination reason')}
+                          value={getSocketOutcomeLabel(socketTrace.outcome, t)}
+                        />
+                        {socketTrace.frames_truncated === true && (
+                          <p className='text-muted-foreground text-xs'>
+                            {t('Frame capture was truncated.')}
+                          </p>
+                        )}
+                        {socketTrace.answer_truncated === true && (
+                          <p className='text-muted-foreground text-xs'>
+                            {t('Only part of the answer was saved.')}
+                          </p>
+                        )}
+                      </>
+                    )}
                     <DetailRow label={t('User')} value={auditRecord.username} />
                     <DetailRow label={t('Group')} value={auditRecord.group} />
                     <DetailRow
@@ -683,7 +755,7 @@ export function RequestAuditDialog({
                     <DetailRow label={t('Method')} value={auditRecord.method} />
                     <DetailRow
                       label={t('Status Code')}
-                      value={auditRecord.status_code ?? '-'}
+                      value={auditRecord.status_code || '-'}
                     />
                     <DetailRow
                       label={t('Created At')}

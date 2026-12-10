@@ -92,6 +92,45 @@ describe('request audit payload tabs', () => {
     )
   })
 
+  test('shows the WebSocket connection, turn and capture limits from the trace', async () => {
+    getRequestAuditPayloadByRequestId.mockImplementation(
+      async (_id: string, section: string) => ({
+        success: true,
+        data:
+          section === 'trace'
+            ? {
+                trace: {
+                  connection_request_id: 'socket-A',
+                  turn: 2,
+                  outcome: 'incomplete',
+                  frames_truncated: true,
+                  answer_truncated: true,
+                },
+              }
+            : {},
+      })
+    )
+    renderDialog(
+      <RequestAuditDialog
+        open
+        onOpenChange={vi.fn()}
+        loading={false}
+        auditRecord={{ ...auditRecord, route_group: 'responses_websocket' }}
+        onOpenRequestAudit={vi.fn()}
+      />
+    )
+    expect(
+      await screen.findByText('socket-A', { selector: 'span.font-mono' })
+    ).toBeInTheDocument()
+    expect(screen.getByText('Response turn')).toBeInTheDocument()
+    expect(screen.getByText('Termination reason')).toBeInTheDocument()
+    expect(screen.getByText('Frame capture was truncated.')).toBeInTheDocument()
+    expect(
+      screen.getByText('Only part of the answer was saved.')
+    ).toBeInTheDocument()
+    expect(getRequestAuditPayloadByRequestId).toHaveBeenCalledTimes(2)
+  })
+
   test('opens on trace and defers large wire payloads until their tab is selected', async () => {
     const user = userEvent.setup()
     renderDialog(

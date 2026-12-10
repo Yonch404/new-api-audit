@@ -2,14 +2,19 @@ package response_rewrite
 
 import (
 	"bytes"
+	"net/http"
 	"strconv"
+	"sync/atomic"
 
 	"github.com/gin-gonic/gin"
 )
 
+const clientIdentityWriterKey = "response_rewrite_writer"
+
 type responseIdentityWriter struct {
 	gin.ResponseWriter
 	context *gin.Context
+	capture atomic.Pointer[gin.ResponseWriter]
 }
 
 func WrapResponseWriter(c *gin.Context) {
@@ -19,13 +24,39 @@ func WrapResponseWriter(c *gin.Context) {
 	if _, ok := GetClientResponseIdentity(c); !ok {
 		return
 	}
-	if _, ok := c.Writer.(*responseIdentityWriter); ok {
+	if _, ok := c.Get(clientIdentityWriterKey); ok {
 		return
 	}
-	c.Writer = &responseIdentityWriter{
+	writer := &responseIdentityWriter{
 		ResponseWriter: c.Writer,
 		context:        c,
 	}
+	c.Set(clientIdentityWriterKey, writer)
+	c.Writer = writer
+}
+
+// WrapClientResponseCapture places an observer after identity rewriting, even
+// when a later channel attempt first enables the observer.
+func WrapClientResponseCapture(c *gin.Context, wrap func(gin.ResponseWriter) gin.ResponseWriter) {
+	if value, ok := c.Get(clientIdentityWriterKey); ok {
+		writer := value.(*responseIdentityWriter)
+		// A stream keepalive can already be writing on another goroutine.
+		capture := wrap(writer.ResponseWriter)
+		writer.capture.Store(&capture)
+		return
+	}
+	c.Writer = wrap(c.Writer)
+}
+
+func (w *responseIdentityWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *responseIdentityWriter) output() gin.ResponseWriter {
+	if capture := w.capture.Load(); capture != nil {
+		return *capture
+	}
+	return w.ResponseWriter
 }
 
 func (w *responseIdentityWriter) Write(data []byte) (int, error) {
@@ -34,7 +65,7 @@ func (w *responseIdentityWriter) Write(data []byte) (int, error) {
 		rewritten = data
 	}
 	w.updateContentLength(data, rewritten, isEventStream)
-	written, writeErr := w.ResponseWriter.Write(rewritten)
+	written, writeErr := w.output().Write(rewritten)
 	if writeErr != nil {
 		return written, writeErr
 	}
@@ -48,7 +79,7 @@ func (w *responseIdentityWriter) WriteString(data string) (int, error) {
 		rewritten = original
 	}
 	w.updateContentLength(original, rewritten, isEventStream)
-	written, writeErr := w.ResponseWriter.WriteString(string(rewritten))
+	written, writeErr := w.output().WriteString(string(rewritten))
 	if writeErr != nil {
 		return written, writeErr
 	}

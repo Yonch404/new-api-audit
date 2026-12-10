@@ -52,7 +52,7 @@ function getColumn(
 
 describe('usage log adaptive column widths', () => {
   test('uses audit as the flexible common-log column', () => {
-    const { result } = renderHook(() => useCommonLogsColumns(true, true))
+    const { result } = renderHook(() => useCommonLogsColumns(true, false, false, true))
     const columns = result.current as ColumnDef<unknown>[]
 
     expect(getColumn(columns, 'created_at').meta?.widthMode).toBe('preferred')
@@ -113,7 +113,7 @@ describe('usage log adaptive column widths', () => {
   })
 
   test('keeps task statuses compact and gives details the remaining width', () => {
-    const { result } = renderHook(() => useTaskLogsColumns(true, true))
+    const { result } = renderHook(() => useTaskLogsColumns(true, false, true))
     const columns = result.current as ColumnDef<unknown>[]
 
     expect(getColumn(columns, 'status').meta?.widthMode).toBe('content')

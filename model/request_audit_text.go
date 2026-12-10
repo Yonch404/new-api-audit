@@ -173,6 +173,10 @@ func ExtractAggregatedTextFromAuditPayload(payload map[string]any) string {
 	if len(payload) == 0 {
 		return ""
 	}
+	if payload["body_kind"] == "websocket" {
+		text, _ := payload["aggregated_text"].(string)
+		return text
+	}
 	if bodyJSON, ok := payload["body_json"]; ok {
 		if text := extractRepresentativeAuditText(bodyJSON, auditTextModeSnapshot); text != "" {
 			return text

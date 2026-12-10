@@ -111,6 +111,10 @@ func (c *auditBodyCapture) capture(data []byte) {
 	_, _ = c.buffer.Write(data)
 }
 
+func (w *auditResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 func (w *auditResponseWriter) Write(data []byte) (int, error) {
 	w.capture(data)
 	return w.ResponseWriter.Write(data)
@@ -287,22 +291,27 @@ func CaptureRequestAuditRelayInfo(c *gin.Context, info *relaycommon.RelayInfo) {
 		state.Audit.ChannelId = info.ChannelId
 		state.Audit.ChannelName = c.GetString("channel_name")
 		state.Audit.ChannelType = info.ChannelType
-		state.TracePayload["channel"] = map[string]any{
-			"channel_id":               info.ChannelId,
-			"channel_name":             c.GetString("channel_name"),
-			"channel_type":             info.ChannelType,
-			"channel_is_multi_key":     info.ChannelIsMultiKey,
-			"channel_multi_key_index":  info.ChannelMultiKeyIndex,
-			"channel_base_url":         info.ChannelBaseUrl,
-			"api_type":                 info.ApiType,
-			"api_version":              info.ApiVersion,
-			"organization":             info.Organization,
-			"upstream_model_name":      info.UpstreamModelName,
-			"is_model_mapped":          info.IsModelMapped,
-			"headers_override":         sanitizeObject(info.HeadersOverride),
-			"param_override":           sanitizeObject(info.ParamOverride),
-			"runtime_headers_override": sanitizeObject(info.RuntimeHeadersOverride),
+		channel := map[string]any{
+			"channel_id":              info.ChannelId,
+			"channel_name":            c.GetString("channel_name"),
+			"channel_type":            info.ChannelType,
+			"channel_is_multi_key":    info.ChannelIsMultiKey,
+			"channel_multi_key_index": info.ChannelMultiKeyIndex,
+			"api_type":                info.ApiType,
+			"api_version":             info.ApiVersion,
+			"organization":            info.Organization,
+			"upstream_model_name":     info.UpstreamModelName,
+			"is_model_mapped":         info.IsModelMapped,
 		}
+		// Custom overrides may contain credentials under provider-specific keys.
+		// The WebSocket handshake records its own allowlisted protocol metadata.
+		if state.Audit.RouteGroup != "responses_websocket" {
+			channel["channel_base_url"] = info.ChannelBaseUrl
+			channel["headers_override"] = sanitizeObject(info.HeadersOverride)
+			channel["runtime_headers_override"] = sanitizeObject(info.RuntimeHeadersOverride)
+			channel["param_override"] = sanitizeObject(info.ParamOverride)
+		}
+		state.TracePayload["channel"] = channel
 	}
 }
 
@@ -414,6 +423,10 @@ func AppendRequestAuditAttempt(c *gin.Context, channelID int, channelName string
 	if err != nil {
 		entry["error"] = err.Error()
 	}
+	if handshake, ok := state.TracePayload["upstream_handshake"]; ok {
+		entry["handshake"] = handshake
+		delete(state.TracePayload, "upstream_handshake")
+	}
 	attempts = append(attempts, entry)
 	state.TracePayload["attempts"] = attempts
 	state.Audit.RetryCount = len(attempts)
@@ -491,6 +504,10 @@ func FinishRequestAudit(c *gin.Context) error {
 	}
 	captureRequestAuditResponse(c, state)
 	finalizeRequestAuditUpstreamResponse(state)
+	return state.persist()
+}
+
+func (state *requestAuditState) persist() error {
 	attachLinkedLogs(state)
 	syncRequestAuditRelayInfo(state)
 	model.SetRequestAuditAggregatedTextPreview(state.Audit, state.ResponsePayload)
@@ -521,6 +538,7 @@ func attachLinkedLogs(state *requestAuditState) {
 	if err != nil || len(logs) == 0 {
 		return
 	}
+	model.FormatAdminLogs(logs)
 	items := make([]map[string]any, 0, len(logs))
 	for _, logItem := range logs {
 		if logItem == nil {
@@ -877,42 +895,60 @@ func extractMultipartFiles(form *multipart.Form) []map[string]any {
 	return files
 }
 
-func sanitizeObject(v any) any {
-	switch value := v.(type) {
-	case map[string]any:
-		result := make(map[string]any, len(value))
-		for key, item := range value {
-			result[key] = sanitizePayloadByKey(key, item)
-		}
-		return result
-	case []any:
-		result := make([]any, 0, len(value))
-		for _, item := range value {
-			result = append(result, sanitizeObject(item))
-		}
-		return result
-	default:
-		return sanitizePayloadValue("", value)
-	}
+func sanitizeObject(value any) any {
+	return sanitizePayloadByKey("", value)
 }
 
 func sanitizePayloadByKey(key string, value any) any {
 	switch item := value.(type) {
 	case map[string]any:
 		result := make(map[string]any, len(item))
-		for subKey, subValue := range item {
-			result[subKey] = sanitizePayloadByKey(subKey, subValue)
+		eventType, _ := item["type"].(string)
+		for k, v := range item {
+			text, ok := v.(string)
+			if !ok {
+				result[k] = sanitizePayloadByKey(k, v)
+				continue
+			}
+			switch {
+			case isAuditMediaField(key, eventType, k):
+				result[k] = map[string]any{"omitted": true, "reason": "binary_or_base64", "size": len(text), "field": k}
+			// Protocol-declared output text may be a long word or identifier.
+			case (eventType == "output_text" || eventType == "response.output_text.done") && k == "text",
+				eventType == "response.output_text.delta" && k == "delta":
+				if strings.HasPrefix(strings.TrimSpace(text), "data:") {
+					result[k] = sanitizeStringValue(k, text)
+				} else {
+					result[k] = truncateAuditText(text)
+				}
+			default:
+				result[k] = sanitizeStringValue(k, text)
+			}
 		}
 		return result
 	case []any:
 		result := make([]any, 0, len(item))
-		for _, subValue := range item {
-			result = append(result, sanitizePayloadByKey(key, subValue))
+		for _, v := range item {
+			result = append(result, sanitizePayloadByKey(key, v))
 		}
 		return result
 	default:
 		return sanitizePayloadValue(key, item)
 	}
+}
+
+func isAuditMediaField(parent, eventType, field string) bool {
+	switch field {
+	case "file_data", "partial_image_b64", "b64_json":
+		return true
+	case "data":
+		return parent == "input_audio" || parent == "audio" || eventType == "input_audio"
+	case "delta":
+		return eventType == "response.audio.delta" || eventType == "response.output_audio.delta"
+	case "result":
+		return eventType == "image_generation_call"
+	}
+	return false
 }
 
 func sanitizePayloadValue(key string, value any) any {
@@ -942,7 +978,7 @@ func sanitizeStringValue(key, value string) any {
 func isSensitiveKey(key string) bool {
 	normalized := strings.ToLower(strings.TrimSpace(key))
 	switch normalized {
-	case "authorization", "cookie", "x-api-key", "x-goog-api-key", "mj-api-secret", "key", "api_key":
+	case "authorization", "proxy-authorization", "cookie", "set-cookie", "sec-websocket-key", "sec-websocket-protocol", "api-key", "access_token", "signature", "x-amz-signature", "x-api-key", "x-goog-api-key", "mj-api-secret", "key", "api_key":
 		return true
 	default:
 		return false

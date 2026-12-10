@@ -90,16 +90,25 @@ func (RequestAuditPayload) GormDBDataType(db *gorm.DB, _ *schema.Field) string {
 	return "TEXT"
 }
 
+// ClickHouse stores usage logs, while request audits rely on relational
+// uniqueness, updates and retention deletes.
+func requestAuditDB() *gorm.DB {
+	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		return DB
+	}
+	return LOG_DB
+}
+
 func UpsertRequestAudit(audit *RequestAudit) error {
 	if audit == nil {
 		return nil
 	}
-	return LOG_DB.Save(audit).Error
+	return requestAuditDB().Save(audit).Error
 }
 
 func GetRequestAuditByRequestID(requestID string) (*RequestAudit, error) {
 	var audit RequestAudit
-	err := LOG_DB.Where("request_id = ?", requestID).First(&audit).Error
+	err := requestAuditDB().Where("request_id = ?", requestID).First(&audit).Error
 	if err != nil {
 		return nil, err
 	}
@@ -158,7 +167,7 @@ func ListRequestAuditsByMJID(mjID string, limit int) ([]*RequestAudit, error) {
 }
 
 func requestAuditOverviewQuery() *gorm.DB {
-	return LOG_DB.Omit("RequestPayload", "ResponsePayload", "TracePayload")
+	return requestAuditDB().Omit("RequestPayload", "ResponsePayload", "TracePayload")
 }
 
 func LoadRequestAuditPayloads(audit *RequestAudit, fields RequestAuditPayloadFields) error {
@@ -178,7 +187,7 @@ func LoadRequestAuditPayloads(audit *RequestAudit, fields RequestAuditPayloadFie
 	}
 
 	var payloads RequestAudit
-	if err := LOG_DB.Select(columns).Where("request_id = ?", audit.RequestID).First(&payloads).Error; err != nil {
+	if err := requestAuditDB().Select(columns).Where("request_id = ?", audit.RequestID).First(&payloads).Error; err != nil {
 		return err
 	}
 	if fields&RequestAuditRequestPayload != 0 {
@@ -195,7 +204,7 @@ func LoadRequestAuditPayloads(audit *RequestAudit, fields RequestAuditPayloadFie
 
 func CountOldRequestAudits(ctx context.Context, targetTimestamp int64) (int64, error) {
 	var total int64
-	if err := LOG_DB.WithContext(ctx).
+	if err := requestAuditDB().WithContext(ctx).
 		Model(&RequestAudit{}).
 		Where("created_at < ?", targetTimestamp).
 		Count(&total).Error; err != nil {
@@ -213,7 +222,7 @@ func DeleteOldRequestAuditBatch(ctx context.Context, targetTimestamp int64, batc
 	}
 
 	var ids []int64
-	if err := LOG_DB.WithContext(ctx).
+	if err := requestAuditDB().WithContext(ctx).
 		Model(&RequestAudit{}).
 		Where("created_at < ?", targetTimestamp).
 		Order("id asc").
@@ -225,7 +234,7 @@ func DeleteOldRequestAuditBatch(ctx context.Context, targetTimestamp int64, batc
 		return 0, nil
 	}
 
-	result := LOG_DB.WithContext(ctx).Delete(&RequestAudit{}, ids)
+	result := requestAuditDB().WithContext(ctx).Delete(&RequestAudit{}, ids)
 	if result.Error != nil {
 		return 0, result.Error
 	}
@@ -343,7 +352,7 @@ func GetAggregatedTextsByRequestIDs(requestIDs []string) (map[string]string, err
 		RequestID             string  `gorm:"column:request_id"`
 		AggregatedTextPreview *string `gorm:"column:aggregated_text_preview"`
 	}
-	if err := LOG_DB.Model(&RequestAudit{}).
+	if err := requestAuditDB().Model(&RequestAudit{}).
 		Select("request_id, aggregated_text_preview").
 		Where("request_id IN ?", uniqueIDs).
 		Find(&audits).Error; err != nil {
@@ -366,7 +375,7 @@ func GetAggregatedTextsByRequestIDs(requestIDs []string) (map[string]string, err
 		RequestID       string              `gorm:"column:request_id"`
 		ResponsePayload RequestAuditPayload `gorm:"column:response_payload"`
 	}
-	if err := LOG_DB.Model(&RequestAudit{}).
+	if err := requestAuditDB().Model(&RequestAudit{}).
 		Select("request_id, response_payload").
 		Where("request_id IN ?", legacyRequestIDs).
 		Find(&legacyAudits).Error; err != nil {

@@ -3,6 +3,8 @@ package model
 import (
 	"database/sql/driver"
 	"encoding/base64"
+	"github.com/QuantumNous/new-api/common"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -155,4 +157,47 @@ func TestRequestAuditOverviewAndPayloadLoaderReadOnlySelectedLargeFields(t *test
 	assert.Empty(t, overview.RequestPayload)
 	assert.Empty(t, overview.ResponsePayload)
 	assert.Equal(t, RequestAuditPayload(`{"trace":"selected"}`), overview.TracePayload)
+}
+
+func TestRequestAuditRoutesStorageAndLinkedLogsAcrossDatabases(t *testing.T) {
+	primary, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "primary.db")), &gorm.Config{})
+	require.NoError(t, err)
+	logs, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "logs.db")), &gorm.Config{})
+	require.NoError(t, err)
+	oldDB, oldLogDB, oldType := DB, LOG_DB, common.LogDatabaseType()
+	DB, LOG_DB = primary, logs
+	t.Cleanup(func() {
+		DB, LOG_DB = oldDB, oldLogDB
+		common.SetLogDatabaseType(oldType)
+		for _, db := range []*gorm.DB{primary, logs} {
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			require.NoError(t, sqlDB.Close())
+		}
+	})
+	common.SetLogDatabaseType(common.DatabaseTypeClickHouse)
+	require.NoError(t, migrateRequestAudits())
+	assert.False(t, logs.Migrator().HasTable(&RequestAudit{}))
+	require.NoError(t, logs.AutoMigrate(&Log{}))
+	preview := "stored answer"
+	audit := &RequestAudit{RequestID: "ws-storage", TaskID: "task", CreatedAt: 10, AggregatedTextPreview: &preview, ResponsePayload: RequestAuditPayload(`{"body_kind":"websocket","aggregated_text":"stored answer"}`)}
+	require.NoError(t, UpsertRequestAudit(audit))
+	require.NoError(t, logs.Create(&Log{RequestId: audit.RequestID, Quota: 7}).Error)
+	overview, err := GetPreferredRequestAuditByTaskID("task")
+	require.NoError(t, err)
+	assert.Empty(t, overview.ResponsePayload)
+	require.NoError(t, LoadRequestAuditPayloads(overview, RequestAuditResponsePayload))
+	assert.Equal(t, audit.ResponsePayload, overview.ResponsePayload)
+	previews, err := GetAggregatedTextsByRequestIDs([]string{audit.RequestID})
+	require.NoError(t, err)
+	assert.Equal(t, preview, previews[audit.RequestID])
+	linked, err := GetRequestLogsByRequestID(audit.RequestID)
+	require.NoError(t, err)
+	require.Len(t, linked, 1)
+	assert.Equal(t, 7, linked[0].Quota)
+	n, err := DeleteOldRequestAudits(t.Context(), 11, 1)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, n)
+	_, err = GetRequestAuditByRequestID(audit.RequestID)
+	require.ErrorIs(t, err, gorm.ErrRecordNotFound)
 }

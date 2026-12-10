@@ -15,10 +15,13 @@ func RewriteJSON(c *gin.Context, data []byte) ([]byte, error) {
 	if !ok {
 		return data, nil
 	}
-	return rewriteJSON(identity, data)
+	return identity.RewriteJSON(data)
 }
 
-func rewriteJSON(identity ClientResponseIdentity, data []byte) ([]byte, error) {
+func (identity ClientResponseIdentity) RewriteJSON(data []byte) ([]byte, error) {
+	if identity.Model == "" {
+		return data, nil
+	}
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, donePayload) || !gjson.ValidBytes(trimmed) {
 		return data, nil

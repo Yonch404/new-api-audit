@@ -33,12 +33,14 @@ import type { LogCategory } from '../types'
 export function useColumnsByCategory(
   logCategory: LogCategory,
   isAdmin: boolean,
-  canViewRequestAudit: boolean
+  isRoot: boolean,
+  showBillingSource = false,
+  canViewRequestAudit = false
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
 ): ColumnDef<any>[] {
-  const commonColumns = useCommonLogsColumns(isAdmin, canViewRequestAudit)
+  const commonColumns = useCommonLogsColumns(isAdmin, isRoot, showBillingSource, canViewRequestAudit)
   const drawingColumns = useDrawingLogsColumns(isAdmin, canViewRequestAudit)
-  const taskColumns = useTaskLogsColumns(isAdmin, canViewRequestAudit)
+  const taskColumns = useTaskLogsColumns(isAdmin, isRoot, canViewRequestAudit)
 
   switch (logCategory) {
     case 'common':

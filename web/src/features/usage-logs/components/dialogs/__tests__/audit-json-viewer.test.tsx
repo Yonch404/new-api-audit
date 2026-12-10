@@ -45,8 +45,8 @@ describe('AuditJsonViewer', () => {
       if (!editor || !gutters || !scroller) {
         throw new Error('CodeMirror layout elements are unavailable')
       }
-      expect(getComputedStyle(editor).fontSize).toBe('0.8125rem')
-      expect(getComputedStyle(gutters).fontSize).toBe('0.75rem')
+      expect(getComputedStyle(editor).fontSize).toBe('13px')
+      expect(getComputedStyle(gutters).fontSize).toBe('12px')
       expect(getComputedStyle(scroller).scrollbarWidth).toBe('auto')
     })
   })

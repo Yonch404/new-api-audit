@@ -2,8 +2,11 @@ package service
 
 import (
 	"bytes"
+	"github.com/gorilla/websocket"
+	"github.com/stretchr/testify/assert"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -202,4 +205,26 @@ func TestSyncRequestAuditRelayInfoFallsBackToLinkedLogMapping(t *testing.T) {
 	require.Equal(t, "dsr", modelResolution["requested_model"])
 	require.Equal(t, "deepseek-reasoner", modelResolution["upstream_model"])
 	require.Equal(t, true, modelResolution["is_model_mapped"])
+}
+
+func TestResponsesWSAuditPreservesTextAndOmitsMedia(t *testing.T) {
+	a := &ResponsesWSAudit{requestAuditState: ensureRequestAuditState(&requestAuditState{}), byteLimit: 4096, answerParts: make(map[[2]int]*wsAnswerPart)}
+	text := strings.Repeat("identifier", 30)
+	for _, event := range []map[string]any{
+		{"type": "response.output_text.delta", "delta": text},
+		{"type": "response.output_audio.delta", "delta": "AAAA"},
+		{"type": "response.output_item.done", "item": map[string]any{"type": "image_generation_call", "result": "BBBB"}},
+	} {
+		body, err := common.Marshal(event)
+		require.NoError(t, err)
+		a.Frame(AuditClientResponse, websocket.TextMessage, body)
+	}
+	a.Frame(AuditClientResponse, websocket.BinaryMessage, []byte("binary-content"))
+	stored, err := common.Marshal(a.ResponsePayload)
+	require.NoError(t, err)
+	assert.Contains(t, string(stored), text)
+	for _, media := range []string{"AAAA", "BBBB", "binary-content"} {
+		assert.NotContains(t, string(stored), media)
+	}
+	assert.Equal(t, 4, a.ResponsePayload["frame_count"])
 }
