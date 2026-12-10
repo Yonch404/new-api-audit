@@ -199,7 +199,7 @@ func TestRequestAuditBodiesAndLogPreviewsRequireAdminSession(t *testing.T) {
 	require.NoError(t, err)
 	pat := model.AccessTokenPrefix + suffix
 	token := model.UserAccessToken{Name: "audit-test", TokenHash: model.AccessTokenFingerprint(pat), TokenHint: model.AccessTokenHint(pat)}
-	require.NoError(t, token.SetScopes([]string{"log:read", service.AccessTokenScopeOf(authz.AuditRead)}))
+	require.NoError(t, token.SetScopes([]string{"log:read", "usage:read", service.AccessTokenScopeOf(authz.AuditRead)}))
 	require.NoError(t, model.CreateUserAccessToken(admin.Id, &token, service.AccessTokenMaxPerUser))
 
 	preview := "private answer preview"
@@ -208,7 +208,9 @@ func TestRequestAuditBodiesAndLogPreviewsRequireAdminSession(t *testing.T) {
 		RequestPayload: `{"body_text":"private request body"}`,
 	}
 	require.NoError(t, model.UpsertRequestAudit(&audit))
-	require.NoError(t, model.LOG_DB.Create(&model.Log{RequestId: audit.RequestID, Type: model.LogTypeConsume}).Error)
+	apiKey := model.Token{UserId: admin.Id, Key: "auditlogreadonly", Status: common.TokenStatusEnabled}
+	require.NoError(t, model.DB.Create(&apiKey).Error)
+	require.NoError(t, model.LOG_DB.Create(&model.Log{RequestId: audit.RequestID, Type: model.LogTypeConsume, UserId: admin.Id, TokenId: apiKey.Id, CreatedAt: common.GetTimestamp()}).Error)
 	engine := gin.New()
 	SetApiRouter(engine)
 	for _, path := range []string{"/api/request-audit/req-123", "/api/request-audit/task/task-123", "/api/request-audit/mj/mj-123", "/api/log/"} {
@@ -222,6 +224,7 @@ func TestRequestAuditBodiesAndLogPreviewsRequireAdminSession(t *testing.T) {
 				recorder := httptest.NewRecorder()
 				engine.ServeHTTP(recorder, req)
 				body := recorder.Body.String()
+				assert.Contains(t, recorder.Header().Get("Cache-Control"), "no-store")
 				if path == "/api/log/" && tc.credential != memberSession.AccessToken {
 					require.Equal(t, http.StatusOK, recorder.Code, body)
 					assert.Contains(t, body, audit.RequestID)
@@ -231,9 +234,6 @@ func TestRequestAuditBodiesAndLogPreviewsRequireAdminSession(t *testing.T) {
 						assert.NotContains(t, body, preview)
 					}
 					return
-				}
-				if path != "/api/log/" {
-					assert.Contains(t, recorder.Header().Get("Cache-Control"), "no-store")
 				}
 				if tc.credential == adminSession.AccessToken {
 					require.Equal(t, http.StatusOK, recorder.Code, body)
@@ -247,6 +247,24 @@ func TestRequestAuditBodiesAndLogPreviewsRequireAdminSession(t *testing.T) {
 				}
 			})
 		}
+	}
+	for _, tc := range []struct{ path, credential string }{
+		{"/api/log/self", pat},
+		{"/api/log/self/export", pat},
+		{"/api/log/export", pat},
+		{"/api/log/token", "sk-" + apiKey.Key},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			req.Header.Set("Authorization", "Bearer "+tc.credential)
+			recorder := httptest.NewRecorder()
+			engine.ServeHTTP(recorder, req)
+			require.Equal(t, http.StatusOK, recorder.Code)
+			body := recorder.Body.String()
+			assert.Contains(t, body, audit.RequestID)
+			assert.NotContains(t, body, preview)
+			assert.NotContains(t, body, "private request body")
+		})
 	}
 }
 

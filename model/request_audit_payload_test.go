@@ -1,18 +1,70 @@
 package model
 
 import (
+	"database/sql"
 	"database/sql/driver"
 	"encoding/base64"
-	"github.com/QuantumNous/new-api/common"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/migrator"
 )
+
+func TestRequestAuditPayloadColumnMigration(t *testing.T) {
+	for _, tc := range []struct {
+		dialect gorm.Dialector
+		want    string
+	}{
+		{mysql.New(mysql.Config{SkipInitializeWithVersion: true}), "LONGTEXT"},
+		{postgres.Open(""), "TEXT"},
+		{sqlite.Open(":memory:"), "TEXT"},
+	} {
+		t.Run(tc.dialect.Name(), func(t *testing.T) {
+			recorder := &migrationSQLRecorder{}
+			db, err := gorm.Open(tc.dialect, &gorm.Config{DryRun: true, DisableAutomaticPing: true, Logger: recorder})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+			stmt := &gorm.Statement{DB: db}
+			require.NoError(t, stmt.Parse(&RequestAudit{}))
+			for _, name := range []string{"request_payload", "response_payload", "trace_payload"} {
+				field := stmt.Schema.LookUpField(name)
+				require.NotNil(t, field)
+				assert.Equal(t, tc.want, strings.ToUpper(db.Migrator().FullDataTypeOf(field).SQL))
+				if tc.dialect.Name() != "mysql" {
+					continue
+				}
+				// Exercise the schema comparison AutoMigrate uses for existing
+				// columns, including restart with an already upgraded table.
+				for _, storedType := range []string{"text", "mediumtext", "longtext"} {
+					column := migrator.ColumnType{
+						SQLColumnType: &sql.ColumnType{},
+						NameValue:     sql.NullString{String: name, Valid: true},
+						DataTypeValue: sql.NullString{String: storedType, Valid: true},
+						NullableValue: sql.NullBool{Bool: true, Valid: true},
+					}
+					recorder.reset()
+					require.NoError(t, db.Migrator().MigrateColumn(&RequestAudit{}, field, column))
+					if storedType == "longtext" {
+						assert.Empty(t, recorder.schemaMutations())
+					} else {
+						require.Len(t, recorder.schemaMutations(), 1)
+						assert.Equal(t, "ALTER TABLE `request_audits` MODIFY COLUMN `"+name+"` LONGTEXT", recorder.schemaMutations()[0])
+					}
+				}
+			}
+		})
+	}
+}
 
 func TestRequestAuditPayloadValueKeepsSmallPayloadPlaintext(t *testing.T) {
 	payload := RequestAuditPayload(`{"model":"client-model"}`)

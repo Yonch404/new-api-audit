@@ -1,8 +1,10 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"net/http"
+	"net/http/httptrace"
 	"sort"
 	"strings"
 	"time"
@@ -43,19 +45,45 @@ const (
 	AuditClientResponse
 )
 
-func BeginResponsesWSAudit(requestID, connectionID, path, eventID, streamID string, turn int) *ResponsesWSAudit {
+// The server upgrader writes 101 directly to its hijacked connection. Only
+// the negotiated subprotocol is exposed back to the relay.
+func responsesWSClientHandshakeTrace(c *gin.Context, protocol string) map[string]any {
+	input, ok := c.Request.Context().Value(auditClientInputKey{}).(auditClientInput)
+	if !ok {
+		return nil
+	}
+	u := input.url
+	u.Scheme = "ws"
+	if c.Request.TLS != nil {
+		u.Scheme = "wss"
+	}
+	u.Host = c.Request.Host
+	headers := auditHeaders(input.headers)
+	headers["Host"] = c.Request.Host
+	responseHeaders := make(http.Header)
+	if protocol != "" {
+		responseHeaders.Set("Sec-WebSocket-Protocol", protocol)
+	}
+	return map[string]any{"url": u.String(), "request_headers": headers,
+		"status": http.StatusSwitchingProtocols, "response_headers": auditHeaders(responseHeaders)}
+}
+
+func BeginResponsesWSAudit(c *gin.Context, requestID, connectionID, protocol, eventID, streamID string, turn int) *ResponsesWSAudit {
 	if !ShouldEnableRequestAudit() {
 		return nil
 	}
 	now := time.Now()
 	state := ensureRequestAuditState(&requestAuditState{Audit: &model.RequestAudit{
 		RequestID: requestID, CreatedAt: now.Unix(), StartedAt: now.UnixMilli(), RouteGroup: "responses_websocket",
-		RoutePath: path, Method: http.MethodGet, Mode: GetRequestAuditMode(), IsStream: true,
+		RoutePath: c.Request.URL.Path, Method: http.MethodGet, Mode: GetRequestAuditMode(), IsStream: true,
 		RelayFormat: string(types.RelayFormatOpenAIResponses),
 	}})
 	state.TracePayload["turn"] = turn
 	state.TracePayload["transport"] = "websocket"
 	state.TracePayload["connection_request_id"] = connectionID
+	if handshake := responsesWSClientHandshakeTrace(c, protocol); handshake != nil {
+		state.TracePayload["client_handshake"] = handshake
+	}
 	if streamID != "" {
 		state.TracePayload["stream_id"] = streamID
 	}
@@ -105,23 +133,35 @@ func BindResponsesWSAudit(c *gin.Context) {
 	a.Audit.TokenName = c.GetString("token_name")
 }
 
-// Capture only protocol headers. A custom upstream header or signed query can
-// carry credentials even if its name does not look like a secret.
-func CaptureAuditWebSocketHandshake(c *gin.Context, headers http.Header, response *http.Response) {
+// Gorilla builds the final handshake internally. net/http reports the fields
+// written by Request.Write, including Host, generated protocol headers and cookies.
+func TraceAuditWebSocketHandshake(c *gin.Context, url string, headers http.Header) (context.Context, func(*http.Response, error)) {
+	ctx := c.Request.Context()
 	state := GetRequestAuditState(c)
 	if state == nil || state.Audit.RouteGroup != "responses_websocket" {
-		return
+		return ctx, nil
 	}
-	handshake := map[string]any{}
-	if response != nil {
-		handshake["status"] = response.StatusCode
-	}
-	for _, key := range []string{"Content-Type", "OpenAI-Beta", "Sec-WebSocket-Version"} {
-		if v := headers.Get(key); v != "" {
-			handshake[key] = truncateAuditText(v)
+	written := make(http.Header)
+	trace := &httptrace.ClientTrace{WroteHeaderField: func(key string, values []string) {
+		written[key] = append(written[key], values...)
+	}}
+	return httptrace.WithClientTrace(ctx, trace), func(response *http.Response, err error) {
+		handshake := map[string]any{"url": url}
+		if len(written) > 0 {
+			handshake["request_headers"] = auditHeaders(written)
+		} else {
+			// DNS, proxy and validation errors can precede any HTTP write.
+			handshake["configured_headers"] = auditHeaders(headers)
 		}
+		if response != nil {
+			handshake["status"] = response.StatusCode
+			handshake["response_headers"] = auditHeaders(response.Header)
+		}
+		if err != nil {
+			handshake["error"] = err.Error()
+		}
+		state.TracePayload["upstream_handshake"] = handshake
 	}
-	state.TracePayload["upstream_handshake"] = handshake
 }
 
 func (a *ResponsesWSAudit) Frame(direction AuditFrameDirection, kind int, data []byte) {
@@ -157,9 +197,12 @@ func (a *ResponsesWSAudit) Frame(direction AuditFrameDirection, kind int, data [
 		return
 	}
 	frame := map[string]any{"size": len(data)}
-	var msg map[string]any
-	if kind == websocket.TextMessage && common.Unmarshal(data, &msg) == nil && msg != nil {
-		frame["body"] = sanitizeObject(msg)
+	if kind == websocket.TextMessage {
+		frame["text"] = string(data)
+		value, err := common.DecodeJsonValue(bytes.NewReader(data))
+		if err == nil {
+			frame["body"] = value
+		}
 	} else {
 		frame["omitted"] = true
 	}
@@ -214,7 +257,7 @@ func (a *ResponsesWSAudit) answerItem(index int, item ojson.Result) {
 }
 
 func (a *ResponsesWSAudit) answerText(key [2]int, text ojson.Result, snapshot bool) {
-	if text.Type != ojson.String || strings.HasPrefix(strings.TrimSpace(text.Str), "data:") {
+	if text.Type != ojson.String {
 		return
 	}
 	part := a.answerParts[key]
@@ -299,18 +342,22 @@ func (a *ResponsesWSAudit) Finish(outcome string, status int, delivered bool, cl
 
 // Unowned frames have no billing request. Store at most one metadata-only
 // summary per connection under its handshake ID; turns use distinct IDs.
-func RecordResponsesWSConnectionEvents(c *gin.Context, requestID string, rejected, idle, foreign int64) error {
+func RecordResponsesWSConnectionEvents(c *gin.Context, requestID, protocol string, rejected, idle, foreign int64) error {
 	if !ShouldEnableRequestAudit() {
 		return nil
 	}
 	now := time.Now()
+	trace := map[string]any{
+		"transport": "websocket", "connection_request_id": requestID, "rejected_events": rejected,
+		"idle_upstream_frames": idle, "foreign_or_stale_frames": foreign,
+	}
+	if handshake := responsesWSClientHandshakeTrace(c, protocol); handshake != nil {
+		trace["client_handshake"] = handshake
+	}
 	audit := &model.RequestAudit{RequestID: requestID, CreatedAt: now.Unix(), UpdatedAt: now.Unix(),
 		FinishedAt: now.UnixMilli(), RouteGroup: "responses_ws_connection", Mode: GetRequestAuditMode(),
 		Method: http.MethodGet, RoutePath: c.Request.URL.Path, UserId: c.GetInt("id"), TokenId: c.GetInt("token_id"),
-		TracePayload: model.RequestAuditPayload(marshalAuditPart(map[string]any{
-			"transport": "websocket", "connection_request_id": requestID, "rejected_events": rejected,
-			"idle_upstream_frames": idle, "foreign_or_stale_frames": foreign,
-		})),
+		TracePayload: model.RequestAuditPayload(marshalAuditPart(trace)),
 	}
 	model.SetRequestAuditAggregatedTextPreview(audit, nil)
 	return model.UpsertRequestAudit(audit)

@@ -21,6 +21,7 @@ import {
   createContext,
   useCallback,
   useContext,
+  useLayoutEffect,
   useRef,
   useState,
   type ReactNode,
@@ -176,6 +177,13 @@ export function UsageLogsProvider({ children }: { children: ReactNode }) {
     setAuditDialogOpen(false)
     setAuditLoading(false)
   }, [])
+  useLayoutEffect(() => {
+    if (!canViewRequestAudit) {
+      closeAuditDialog()
+      setAuditRecord(null)
+    }
+  }, [canViewRequestAudit, closeAuditDialog])
+
   const [viewScope, setViewScope] = useState<LogsViewScope>('all')
 
   return (

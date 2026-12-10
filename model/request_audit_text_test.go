@@ -30,7 +30,7 @@ func TestExtractAggregatedTextFromResponsePayload_PrefersCompletedEventContent(t
 	require.NoError(t, err)
 
 	aggregated := ExtractAggregatedTextFromResponsePayload(string(rawPayload))
-	require.Equal(t, "*** Begin Patch\n*** Update File: demo.txt\n*** End Patch", aggregated)
+	require.Equal(t, "*** Begin Patch\n*** Update File: demo.txt\n*** End Patch\n", aggregated)
 }
 
 func TestExtractAggregatedTextFromResponsePayload_FallsBackToDeltaFragments(t *testing.T) {
@@ -76,7 +76,7 @@ func TestExtractAggregatedTextFromResponsePayload_DoesNotInsertExtraChunkNewline
 	require.NoError(t, err)
 
 	aggregated := ExtractAggregatedTextFromResponsePayload(string(rawPayload))
-	require.Equal(t, "Hello, I am Codex.\n\n- Model", aggregated)
+	require.Equal(t, `Hello, I am Codex.\n\n- Model`, aggregated)
 }
 
 func TestExtractAggregatedTextFromResponsePayload_RecomputesOverBrokenStoredValue(t *testing.T) {
@@ -109,7 +109,26 @@ func TestExtractAggregatedTextFromAuditPayload_FallsBackToStructuredJSONContent(
 		},
 	})
 
-	require.Equal(t, "*** Begin Patch\n*** Add File: demo.txt\n*** End Patch", aggregated)
+	require.Equal(t, "*** Begin Patch\n*** Add File: demo.txt\n*** End Patch\n", aggregated)
+}
+
+func TestAuditAnswerAndPreviewPreserveOutputText(t *testing.T) {
+	const answer = "  {\"text\":\"literal\\n\"}\n\t"
+	document, err := common.Marshal(map[string]any{"output_text": answer})
+	require.NoError(t, err)
+	for _, payload := range []map[string]any{
+		{"body_kind": "json", "body_text": string(document), "body_json": map[string]any{"output_text": "old projection"}},
+		{"body_kind": "text", "body_text": answer},
+		{"body_kind": "event_stream", "body_text": "data: " + string(document) + "\n\n"},
+		{"body_kind": "json", "body_json": map[string]any{"output_text": answer}},
+	} {
+		require.Equal(t, answer, ExtractAggregatedTextFromAuditPayload(payload))
+		AttachRequestAuditAggregatedTextPreview(payload)
+		require.Equal(t, answer, payload[RequestAuditAggregatedTextPreviewKey])
+	}
+	// The last character within the preview budget may itself be whitespace.
+	prefix := strings.Repeat("界", requestAuditAggregatedTextPreviewRuneLimit-1) + " "
+	require.Equal(t, prefix+"...", buildRequestAuditAggregatedTextPreview(prefix+"x"))
 }
 
 func TestBuildRequestAuditAggregatedTextPreview_TruncatesByRune(t *testing.T) {

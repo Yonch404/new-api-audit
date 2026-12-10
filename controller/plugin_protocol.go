@@ -949,6 +949,15 @@ func RetrieveTaskPluginResponse(c *gin.Context) {
 }
 
 func retrieveTaskPluginResponse(c *gin.Context, deps pluginProtocolBridgeDeps) {
+	audit := service.BeginRequestAudit(c, "task_fetch")
+	if audit != nil {
+		audit.Audit.RelayFormat = string(types.RelayFormatOpenAIResponses)
+		defer func() {
+			if err := service.FinishRequestAudit(c); err != nil {
+				logger.LogError(c, "request audit persist failed: "+err.Error())
+			}
+		}()
+	}
 	deps = deps.withDefaults()
 	responseID := strings.TrimSpace(c.Param("response_id"))
 	if !strings.HasPrefix(responseID, "resp_") {
@@ -969,6 +978,12 @@ func retrieveTaskPluginResponse(c *gin.Context, deps pluginProtocolBridgeDeps) {
 	if !exists || task == nil {
 		writeTaskPluginResponseNotFound(c, responseID, "missing")
 		return
+	}
+	if audit != nil {
+		service.SetRequestAuditTaskID(c, task.TaskID)
+		audit.Audit.ChannelId = task.ChannelId
+		audit.Audit.ModelName = task.Properties.OriginModelName
+		audit.Audit.UpstreamModelName = task.Properties.UpstreamModelName
 	}
 	if !task.ResultRetrievable() {
 		writeTaskPluginResponseNotFound(c, responseID, "result_discarded")

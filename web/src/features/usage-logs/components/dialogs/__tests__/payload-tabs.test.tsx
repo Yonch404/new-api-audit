@@ -92,6 +92,28 @@ describe('request audit payload tabs', () => {
     )
   })
 
+  test('shows the request start and finish times in the same units as the audit recorder', () => {
+    const start = new Date(2026, 5, 2, 10, 30, 20).getTime()
+    renderDialog(
+      <RequestAuditDialog
+        open
+        onOpenChange={vi.fn()}
+        loading={false}
+        auditRecord={{
+          ...auditRecord,
+          created_at: start / 1000,
+          started_at: start,
+          finished_at: start + 2000,
+        }}
+        onOpenRequestAudit={vi.fn()}
+      />
+    )
+
+    expect(screen.getByText('Started At: 2026-06-02 10:30:20')).toBeVisible()
+    expect(screen.getByText('Finished At: 2026-06-02 10:30:22')).toBeVisible()
+    expect(screen.getByText('2026-06-02 10:30:22')).toBeVisible()
+  })
+
   test('shows the WebSocket connection, turn and capture limits from the trace', async () => {
     getRequestAuditPayloadByRequestId.mockImplementation(
       async (_id: string, section: string) => ({
@@ -253,9 +275,10 @@ describe('request audit payload tabs', () => {
   })
 
   test('loads the complete answer without requiring the client response tab', async () => {
+    const user = userEvent.setup()
     const answerPreview = 'This is only the bounded answer preview...'
     const completeAnswer =
-      'This is the complete answer returned by the dedicated answer payload.'
+      '  This is the complete answer returned by the dedicated answer payload.\n'
     getRequestAuditPayloadByRequestId.mockImplementation(
       async (_requestId: string, section: string) => {
         if (section === 'answer') {
@@ -288,7 +311,12 @@ describe('request audit payload tabs', () => {
     )
 
     expect(screen.getByText(answerPreview)).toBeInTheDocument()
-    expect(await screen.findByText(completeAnswer)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Copy' })).toBeDisabled()
+    expect(
+      await screen.findByText(completeAnswer, { normalizer: (text) => text })
+    ).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Copy' }))
+    expect(await navigator.clipboard.readText()).toBe(completeAnswer)
     expect(getRequestAuditPayloadByRequestId).toHaveBeenCalledWith(
       'req-audit-tabs',
       'answer'

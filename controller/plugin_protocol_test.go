@@ -153,9 +153,8 @@ func TestServeTaskPluginProtocolDisconnectDuringSubmissionFinishesDurableWithout
 	}
 }
 
-func TestServeTaskPluginProtocolDisconnectBeforeDurableBarrierPersistsAndSettlesWithoutRefund(t *testing.T) {
-	events := make([]string, 0, 3)
-	database := setupTaskSubmissionDatabase(t, true, &events)
+func enableTaskPluginAudit(t *testing.T) {
+	t.Helper()
 	logDB, dialect := openTaskDialectDatabase(t, &model.Log{}, &model.RequestAudit{})
 	oldLogDB, oldSelfUse := model.LOG_DB, operation_setting.SelfUseModeEnabled
 	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
@@ -165,6 +164,12 @@ func TestServeTaskPluginProtocolDisconnectBeforeDurableBarrierPersistsAndSettles
 		model.LOG_DB, operation_setting.SelfUseModeEnabled = oldLogDB, oldSelfUse
 		common.SetDatabaseTypes(oldMain, oldLog)
 	})
+}
+
+func TestServeTaskPluginProtocolDisconnectBeforeDurableBarrierPersistsAndSettlesWithoutRefund(t *testing.T) {
+	events := make([]string, 0, 3)
+	database := setupTaskSubmissionDatabase(t, true, &events)
+	enableTaskPluginAudit(t)
 	previousLogConsumeEnabled := common.LogConsumeEnabled
 	common.LogConsumeEnabled = false
 	t.Cleanup(func() { common.LogConsumeEnabled = previousLogConsumeEnabled })
@@ -1169,6 +1174,7 @@ func TestRetrieveTaskPluginResponseHidesDiscardedResult(t *testing.T) {
 }
 
 func TestRetrieveTaskPluginResponseSuccessRendersFinal(t *testing.T) {
+	enableTaskPluginAudit(t)
 	logs := make([]string, 0, 1)
 	pinned := compilePluginProtocolRetrieveEndpoint(t, "retrieve-success", `
 		export const protocols = {openai_responses: {
@@ -1208,6 +1214,23 @@ func TestRetrieveTaskPluginResponseSuccessRendersFinal(t *testing.T) {
 	require.Len(t, response.Output, 1)
 	require.Len(t, response.Output[0].Content, 1)
 	assert.Equal(t, "retrieved-final", response.Output[0].Content[0].Text)
+
+	audit, err := model.GetRequestAuditByRequestID(c.GetString(common.RequestIdKey))
+	require.NoError(t, err)
+	assert.Equal(t, "task_retrieve_success", audit.TaskID)
+	assert.Equal(t, "task_fetch", audit.RouteGroup)
+	assert.Equal(t, "openai_responses", audit.RelayFormat)
+	assert.Equal(t, "video-model", audit.ModelName)
+	assert.Equal(t, "retrieved-final", model.ExtractAggregatedTextFromResponsePayload(string(audit.ResponsePayload)))
+
+	otherUser, denied := newPluginProtocolRetrieveContext("resp_retrieve_success")
+	common.SetContextKey(otherUser, constant.ContextKeyUserId, 72)
+	retrieveTaskPluginResponse(otherUser, deps)
+	require.Equal(t, http.StatusNotFound, denied.Code)
+	missing, err := model.GetRequestAuditByRequestID(otherUser.GetString(common.RequestIdKey))
+	require.NoError(t, err)
+	assert.False(t, missing.Success)
+	assert.Empty(t, missing.TaskID)
 }
 
 func TestRetrieveTaskPluginResponseStreamOnlySuccessSynthesizesFromEvents(t *testing.T) {

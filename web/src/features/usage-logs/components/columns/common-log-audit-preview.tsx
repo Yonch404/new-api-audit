@@ -27,32 +27,9 @@ import {
 
 import { getRequestAuditPayloadByRequestId } from '../../api'
 
-const AUDIT_ANSWER_PREVIEW_RUNE_LIMIT = 160
 const AUDIT_ANSWER_HOVER_DELAY_MS = 500
 const AUDIT_ANSWER_HOVER_CLOSE_DELAY_MS = 200
 const AUDIT_ANSWER_TEXT_SIZE = 'text-[13px] leading-relaxed'
-
-function getAuditAnswerPreview(answerText: string | undefined): string {
-  if (!answerText) return ''
-
-  const text = answerText.trimStart()
-  let preview = ''
-  let runeCount = 0
-  let truncated = false
-
-  for (const character of text) {
-    if (runeCount >= AUDIT_ANSWER_PREVIEW_RUNE_LIMIT) {
-      truncated = true
-      break
-    }
-    preview += character
-    runeCount += 1
-  }
-
-  preview = preview.trimEnd()
-  if (!preview) return ''
-  return truncated ? `${preview}…` : preview
-}
 
 function AuditAnswerHoverContent(props: {
   fallbackText: string
@@ -68,15 +45,14 @@ function AuditAnswerHoverContent(props: {
       if (!result.success || !result.data) {
         throw new Error(result.message || 'Request audit unavailable')
       }
-      const fullAnswerText = result.data.aggregated_text?.trim() ?? ''
-      return fullAnswerText || props.fallbackText
+      return result.data.aggregated_text ?? null
     },
     enabled: props.requestId !== '',
     placeholderData: props.fallbackText,
     retry: false,
     staleTime: Infinity,
   })
-  const answerText = fullAnswerQuery.data?.trim() || props.fallbackText
+  const answerText = fullAnswerQuery.data ?? props.fallbackText
 
   return (
     <div
@@ -97,12 +73,11 @@ export function CommonLogAuditPreview(props: {
   onOpen: (requestId: string) => void
 }) {
   const requestId = props.requestId?.trim() ?? ''
-  const answerPreview = getAuditAnswerPreview(props.answerText)
+  const answerPreview = props.answerText ?? ''
   const canOpen = requestId !== '' && (props.hasAudit || answerPreview !== '')
   const displayText = answerPreview || '—'
-  const hoverText = props.answerText?.trim() ?? ''
   let nativeTitle: string | undefined
-  if (!hoverText) {
+  if (!answerPreview) {
     nativeTitle = canOpen ? props.auditLabel : props.unavailableLabel
   }
   const cursorPositionRef = useRef({ x: 0, y: 0 })
@@ -158,11 +133,11 @@ export function CommonLogAuditPreview(props: {
           />
         }
       >
-        <span className='text-muted-foreground hover:text-foreground line-clamp-2 break-all whitespace-normal transition-colors'>
+        <span className='text-muted-foreground hover:text-foreground line-clamp-2 break-all whitespace-pre-wrap transition-colors'>
           {displayText}
         </span>
       </HoverCardTrigger>
-      {hoverText && (
+      {answerPreview && (
         <HoverCardContent
           role='tooltip'
           align='start'
@@ -173,7 +148,7 @@ export function CommonLogAuditPreview(props: {
           className={`max-h-64 w-80 max-w-[calc(100vw-2rem)] overflow-x-hidden overflow-y-auto overscroll-contain p-3 text-left ${AUDIT_ANSWER_TEXT_SIZE}`}
         >
           <AuditAnswerHoverContent
-            fallbackText={hoverText}
+            fallbackText={answerPreview}
             requestId={requestId}
           />
         </HoverCardContent>

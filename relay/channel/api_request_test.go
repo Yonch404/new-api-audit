@@ -2,15 +2,82 @@ package channel
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestHTTPRetryAuditPreservesFailedExchangesAndPublicTransportError(t *testing.T) {
+	selfUse := operation_setting.SelfUseModeEnabled
+	operation_setting.SelfUseModeEnabled = true
+	t.Cleanup(func() { operation_setting.SelfUseModeEnabled = selfUse })
+	service.InitHttpClient()
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	state := service.BeginRequestAudit(ctx, "relay")
+	require.NotNil(t, state)
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}}
+
+	const firstURL = "fixture://first.example/fail?key=a%2Fb"
+	first, err := http.NewRequest(http.MethodGet, firstURL, nil)
+	require.NoError(t, err)
+	_, err = DoRequest(ctx, first, info)
+	require.EqualError(t, err, "upstream error: do request failed")
+	service.AppendRequestAuditAttempt(ctx, 1, "transport", 1, 0, err)
+
+	const failedBody = "  busy; retry later\n"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/busy" {
+			w.Header().Add("X-Reason", "value one")
+			w.Header().Add("X-Reason", "value two")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, failedBody)
+		}
+	}))
+	defer upstream.Close()
+	secondURL := upstream.URL + "/busy?key=c%2Fd"
+	second, err := http.NewRequest(http.MethodGet, secondURL, nil)
+	require.NoError(t, err)
+	second.Header.Set("Authorization", "Bearer upstream-fixture")
+	resp, err := DoRequest(ctx, second, info)
+	require.NoError(t, err)
+	statusErr := service.RelayErrorHandler(ctx.Request.Context(), resp, false)
+	require.EqualError(t, statusErr, "bad response status code 503")
+	service.AppendRequestAuditAttempt(ctx, 2, "busy", 1, 1, statusErr)
+
+	lastURL := upstream.URL + "/ok"
+	last, err := http.NewRequest(http.MethodGet, lastURL, nil)
+	require.NoError(t, err)
+	resp, err = DoRequest(ctx, last, info)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	service.AppendRequestAuditAttempt(ctx, 3, "ok", 1, 2, nil)
+
+	attempts := state.TracePayload["attempts"].([]map[string]any)
+	require.Len(t, attempts, 3)
+	assert.Equal(t, firstURL, attempts[0]["url"])
+	assert.Equal(t, `Get "`+firstURL+`": unsupported protocol scheme "fixture"`, attempts[0]["error"])
+	assert.Equal(t, secondURL, attempts[1]["url"])
+	assert.Equal(t, statusErr.Error(), attempts[1]["error"])
+	busyReq := attempts[1]["upstream_request"].(map[string]any)
+	assert.Equal(t, "Bearer upstream-fixture", busyReq["headers"].(map[string]any)["Authorization"])
+	busyResp := attempts[1]["upstream_response"].(map[string]any)
+	assert.Equal(t, []string{"value one", "value two"}, busyResp["headers"].(map[string]any)["X-Reason"])
+	assert.Equal(t, failedBody, busyResp["body_text"])
+	assert.NotContains(t, attempts[2], "error")
+	assert.NotContains(t, attempts[2], "upstream_request")
+	assert.NotContains(t, attempts[2], "upstream_response")
+	assert.Equal(t, lastURL, state.UpstreamRequestPayload["url"])
+	assert.Equal(t, http.StatusOK, state.UpstreamResponsePayload["status_code"])
+}
 
 func TestNewTaskAPIRequestInheritsClientCancellation(t *testing.T) {
 	recorder := httptest.NewRecorder()

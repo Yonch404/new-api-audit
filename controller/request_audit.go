@@ -3,6 +3,7 @@ package controller
 import (
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -110,23 +111,15 @@ func respondRequestAudit(c *gin.Context, audit *model.RequestAudit, related []*m
 	common.ApiSuccess(c, buildRequestAuditResponseWithSelection(audit, buildRelatedAuditRecords(related), selection))
 }
 
-func buildRequestAuditResponse(audit *model.RequestAudit, relatedRecords []gin.H, includePayloads bool) gin.H {
-	selection := requestAuditPayloadNone
-	if includePayloads {
-		selection = requestAuditPayloadAll
-	}
-	return buildRequestAuditResponseWithSelection(audit, relatedRecords, selection)
-}
-
 func buildRequestAuditResponseWithSelection(audit *model.RequestAudit, relatedRecords []gin.H, selection requestAuditPayloadSelection) gin.H {
 	var requestPayload any
 	var responsePayload any
 	var tracePayload any
 	if selection.includesRequestPayload() {
-		requestPayload = parseAuditPayload(string(audit.RequestPayload))
+		requestPayload = auditPayloadWithBodyText(parseAuditPayload(string(audit.RequestPayload)))
 	}
 	if selection.exposesResponsePayload() {
-		responsePayload = parseAuditPayload(string(audit.ResponsePayload))
+		responsePayload = auditPayloadWithBodyText(parseAuditPayload(string(audit.ResponsePayload)))
 	}
 	if selection.includesTracePayload() {
 		tracePayload = parseAuditPayload(string(audit.TracePayload))
@@ -181,8 +174,8 @@ func buildRequestAuditResponseWithSelection(audit *model.RequestAudit, relatedRe
 	switch selection {
 	case requestAuditPayloadAll:
 		response["client_request"] = requestPayload
-		response["upstream_request"] = upstreamRequestPayload
-		response["upstream_response"] = upstreamResponsePayload
+		response["upstream_request"] = auditPayloadWithBodyText(upstreamRequestPayload)
+		response["upstream_response"] = auditPayloadWithBodyText(upstreamResponsePayload)
 		response["client_response"] = responsePayload
 		// Keep the original keys for older audit clients.
 		response["request"] = requestPayload
@@ -191,9 +184,9 @@ func buildRequestAuditResponseWithSelection(audit *model.RequestAudit, relatedRe
 	case requestAuditPayloadClientRequest:
 		response["client_request"] = requestPayload
 	case requestAuditPayloadUpstreamRequest:
-		response["upstream_request"] = upstreamRequestPayload
+		response["upstream_request"] = auditPayloadWithBodyText(upstreamRequestPayload)
 	case requestAuditPayloadUpstreamResponse:
-		response["upstream_response"] = upstreamResponsePayload
+		response["upstream_response"] = auditPayloadWithBodyText(upstreamResponsePayload)
 	case requestAuditPayloadClientResponse:
 		response["client_response"] = responsePayload
 	case requestAuditPayloadTrace:
@@ -368,12 +361,57 @@ func buildRelatedAuditRecords(audits []*model.RequestAudit) []gin.H {
 	return items
 }
 
+// Historical records can contain filtered fields alongside the original text,
+// or just the structured fields. Prefer the captured body whenever available.
+func auditPayloadWithBodyText(payload any) any {
+	fields, ok := payload.(map[string]any)
+	if !ok {
+		return payload
+	}
+	if raw, captured := fields["body_text"].(string); captured {
+		if truncated, _ := fields["body_truncated"].(bool); truncated {
+			return fields
+		}
+		if _, exists := fields["body_json"]; exists {
+			if value, err := common.DecodeJsonValue(strings.NewReader(raw)); err == nil {
+				fields["body_json"] = value
+			}
+		} else if fields["body_kind"] == "form" {
+			if values, err := url.ParseQuery(raw); err == nil {
+				fields["body_form"] = values
+			}
+		}
+		return fields
+	}
+	if value, exists := fields["body_json"]; exists {
+		if data, err := common.Marshal(value); err == nil {
+			fields["body_text"] = string(data)
+		}
+	} else if form, ok := fields["body_form"].(map[string]any); ok && fields["body_kind"] != "multipart" {
+		values := url.Values{}
+		for key, entry := range form {
+			switch items := entry.(type) {
+			case string:
+				values.Add(key, items)
+			case []any:
+				for _, item := range items {
+					if text, ok := item.(string); ok {
+						values.Add(key, text)
+					}
+				}
+			}
+		}
+		fields["body_text"] = values.Encode()
+	}
+	return fields
+}
+
 func parseAuditPayload(raw string) any {
 	if raw == "" {
 		return map[string]any{}
 	}
-	var payload any
-	if err := common.Unmarshal([]byte(raw), &payload); err != nil {
+	payload, err := common.DecodeJsonValue(strings.NewReader(raw))
+	if err != nil {
 		return raw
 	}
 	if payloadMap, ok := payload.(map[string]any); ok {

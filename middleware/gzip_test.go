@@ -6,11 +6,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"runtime"
 	"sync/atomic"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
@@ -166,4 +170,49 @@ func TestDecompressRequestZstdEarlyRejectionDoesNotReadBody(t *testing.T) {
 	require.NoError(t, request.Body.Close())
 	assert.Equal(t, http.StatusUnauthorized, response.Code)
 	assert.Zero(t, body.reads.Load(), "an early rejection must not consume the request body")
+}
+
+func TestRequestAuditRetainsClientInputAcrossPluginDispatch(t *testing.T) {
+	previous := operation_setting.SelfUseModeEnabled
+	operation_setting.SelfUseModeEnabled = true
+	t.Cleanup(func() { operation_setting.SelfUseModeEnabled = previous })
+	const target = "/native?key=fixture%2Bkey&same=first&same=second"
+	const body = "private plain text\n"
+	encoder, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
+	require.NoError(t, err)
+	compressed := encoder.EncodeAll([]byte(body), nil)
+	require.NoError(t, encoder.Close())
+
+	plugin := gin.New()
+	plugin.POST("/native", NativeRouteCredential("google"), func(c *gin.Context) {
+		assert.Equal(t, "Bearer vendor-key", c.GetHeader("Authorization"))
+		assert.Empty(t, c.Query("key"))
+		assert.Empty(t, c.GetHeader("Content-Encoding"))
+		state := service.BeginRequestAudit(c, "task_submit")
+		require.NotNil(t, state)
+		defer common.CleanupBodyStorage(c)
+		assert.Equal(t, target, state.RequestPayload["url"])
+		assert.Equal(t, body, state.RequestPayload["body_text"])
+		headers := state.RequestPayload["headers"].(map[string]any)
+		assert.Equal(t, "zstd", headers["Content-Encoding"])
+		assert.Equal(t, "vendor-key", headers["X-Goog-Api-Key"])
+		assert.Equal(t, "session=fixture", headers["Cookie"])
+		assert.NotContains(t, headers, "Authorization")
+		query := state.RequestPayload["query"].(url.Values)
+		assert.Equal(t, "fixture+key", query.Get("key"))
+		assert.Equal(t, []string{"first", "second"}, query["same"])
+		c.Status(http.StatusNoContent)
+	})
+	outer := gin.New()
+	outer.POST("/native", DecompressRequestMiddleware(), func(c *gin.Context) {
+		plugin.ServeHTTP(c.Writer, c.Request)
+	})
+	request := httptest.NewRequest(http.MethodPost, target, bytes.NewReader(compressed))
+	request.Header.Set("X-Goog-Api-Key", "vendor-key")
+	request.Header.Set("Cookie", "session=fixture")
+	request.Header.Set("Content-Type", "text/plain")
+	request.Header.Set("Content-Encoding", "zstd")
+	response := httptest.NewRecorder()
+	outer.ServeHTTP(response, request)
+	assert.Equal(t, http.StatusNoContent, response.Code)
 }

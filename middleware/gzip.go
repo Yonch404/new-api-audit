@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/andybalholm/brotli"
 	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
@@ -98,6 +99,7 @@ func DecompressRequestMiddleware() gin.HandlerFunc {
 		}
 
 		if decompressed {
+			service.PreserveRequestAuditInput(c)
 			c.Request.Header.Del("Content-Encoding")
 		}
 

@@ -57,11 +57,17 @@ const log = usageLogSchema.parse({
 
 function Fixture(props: {
   admin?: boolean
+  showAudit?: boolean
   visibility?: VisibilityState
   logs?: UsageLog[]
   loading?: boolean
 }) {
-  const columns = useCommonLogsColumns(props.admin ?? true, false)
+  const columns = useCommonLogsColumns(
+    props.admin ?? true,
+    false,
+    false,
+    props.showAudit
+  )
   const context = useUsageLogsContext()
   const table = useReactTable({
     data: props.logs ?? [log],
@@ -191,6 +197,31 @@ it.each([false, true])(
     ).not.toBeInTheDocument()
   }
 )
+
+it('keeps the audit answer and detail trigger visible when other log fields are hidden', async () => {
+  const user = userEvent.setup()
+  renderLogs({
+    showAudit: true,
+    logs: [
+      {
+        ...log,
+        request_id: 'req-answer',
+        has_request_audit: true,
+        aggregated_text: 'Private response content',
+      },
+    ],
+  })
+
+  expect(screen.getByRole('button', { name: 'Audit' })).toHaveTextContent(
+    'Private response content'
+  )
+  await user.click(screen.getByRole('button', { name: 'Hide sensitive data' }))
+  expect(screen.getByRole('button', { name: 'Audit' })).toHaveTextContent(
+    'Private response content'
+  )
+  expect(screen.getByRole('button', { name: 'Audit' })).toBeEnabled()
+  expect(screen.queryByText('production-admin')).not.toBeInTheDocument()
+})
 
 it('hides sensitive names and disables full-text inspection when privacy is enabled', async () => {
   const user = userEvent.setup()

@@ -108,17 +108,17 @@ function stringifyValue(value: unknown) {
 }
 
 function getAuditAggregatedText(auditRecord: RequestAuditRecord | null) {
-  if (!auditRecord) return ''
+  if (!auditRecord) return null
   if (typeof auditRecord.aggregated_text === 'string') {
-    return auditRecord.aggregated_text.trim()
+    return auditRecord.aggregated_text
   }
   const responsePayload = auditRecord.response
   if (responsePayload && typeof responsePayload === 'object') {
     const aggregatedText = (responsePayload as Record<string, unknown>)
       .aggregated_text
-    if (typeof aggregatedText === 'string') return aggregatedText.trim()
+    if (typeof aggregatedText === 'string') return aggregatedText
   }
-  return ''
+  return null
 }
 
 function getPayloadSection(
@@ -420,6 +420,14 @@ export function RequestAuditDialog({
   }, [copiedText])
 
   const requestId = auditRecord?.request_id?.trim() ?? ''
+  const startedAt = formatTimestampToDate(
+    auditRecord?.started_at,
+    'milliseconds'
+  )
+  const finishedAt = formatTimestampToDate(
+    auditRecord?.finished_at,
+    'milliseconds'
+  )
   const activePayloadSection = getPayloadSection(activeDetailTab)
   const activePayloadQuery = useQuery({
     queryKey: ['request-audit', 'payload', requestId, activePayloadSection],
@@ -437,19 +445,19 @@ export function RequestAuditDialog({
     retry: false,
     staleTime: Infinity,
   })
-  const answerPreview = getAuditAggregatedText(auditRecord)
+  const answerPreview = getAuditAggregatedText(auditRecord) ?? ''
   const fullAnswerQuery = useQuery({
     queryKey: ['request-audit', 'payload', requestId, 'answer'],
     queryFn: async () => {
       const answerRecord = await fetchRequestAuditSection(requestId, 'answer')
-      return getAuditAggregatedText(answerRecord) || answerPreview
+      return getAuditAggregatedText(answerRecord)
     },
     enabled: open && requestId !== '',
     placeholderData: answerPreview,
     retry: false,
     staleTime: Infinity,
   })
-  const aggregatedText = fullAnswerQuery.data?.trim() || answerPreview
+  const aggregatedText = fullAnswerQuery.data ?? answerPreview
   const activeDetailPayload = getPayloadValue(
     activePayloadQuery.data,
     activePayloadSection
@@ -659,7 +667,7 @@ export function RequestAuditDialog({
                         auditRecord.first_response_ms,
                         true
                       )}
-                      extra={`${t('Started At')}: ${formatTimestampToDate(auditRecord.started_at)}`}
+                      extra={`${t('Started At')}: ${startedAt}`}
                     />
                     <MetricCard
                       label={t('Model Mapping')}
@@ -669,7 +677,7 @@ export function RequestAuditDialog({
                     <MetricCard
                       label={t('Created At')}
                       value={formatTimestampToDate(auditRecord.created_at)}
-                      extra={`${t('Finished At')}: ${formatTimestampToDate(auditRecord.finished_at)}`}
+                      extra={`${t('Finished At')}: ${finishedAt}`}
                     />
                   </div>
                 </div>
@@ -683,6 +691,10 @@ export function RequestAuditDialog({
                       type='button'
                       variant='outline'
                       size='xs'
+                      disabled={
+                        !fullAnswerQuery.data ||
+                        fullAnswerQuery.isPlaceholderData
+                      }
                       onClick={() =>
                         handleCopy('answer-content', aggregatedText)
                       }
@@ -766,11 +778,7 @@ export function RequestAuditDialog({
                       value={formatTimestampToDate(auditRecord.created_at)}
                       mono
                     />
-                    <DetailRow
-                      label={t('Finished At')}
-                      value={formatTimestampToDate(auditRecord.finished_at)}
-                      mono
-                    />
+                    <DetailRow label={t('Finished At')} value={finishedAt} mono />
                   </div>
                 </AuditSection>
 

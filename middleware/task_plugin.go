@@ -72,10 +72,14 @@ func NativeRouteCredential(pluginKeys ...string) gin.HandlerFunc {
 		header := c.Request.Header
 		if viduToken {
 			if scheme, token, found := strings.Cut(header.Get("Authorization"), " "); found && strings.EqualFold(scheme, "Token") {
+				service.PreserveRequestAuditInput(c)
 				header.Set("Authorization", "Bearer "+strings.TrimSpace(token))
 			}
 		}
 		if googleKey {
+			if c.Request.URL.RawQuery != "" || header.Get("X-Goog-Api-Key") != "" {
+				service.PreserveRequestAuditInput(c)
+			}
 			queryKey, removed := "", false
 			kept := make([]string, 0)
 			for part := range strings.SplitSeq(c.Request.URL.RawQuery, "&") {

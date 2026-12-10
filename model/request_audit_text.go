@@ -177,64 +177,58 @@ func ExtractAggregatedTextFromAuditPayload(payload map[string]any) string {
 		text, _ := payload["aggregated_text"].(string)
 		return text
 	}
-	if bodyJSON, ok := payload["body_json"]; ok {
-		if text := extractRepresentativeAuditText(bodyJSON, auditTextModeSnapshot); text != "" {
-			return text
-		}
-		if text := strings.TrimSpace(extractRepresentativeAuditText(bodyJSON, auditTextModeFragment)); text != "" {
-			return text
-		}
-	}
-	bodyText := common.Interface2String(payload["body_text"])
-	if bodyText == "" {
-		return ""
-	}
-	switch strings.ToLower(strings.TrimSpace(common.Interface2String(payload["body_kind"]))) {
-	case "event_stream":
+	bodyText, captured := payload["body_text"].(string)
+	kind, _ := payload["body_kind"].(string)
+	bodyJSON, hasJSON := payload["body_json"]
+	if captured && kind == "event_stream" {
 		if text := extractAuditTextFromEventStream(bodyText, auditTextModeSnapshot); text != "" {
 			return text
 		}
-		if text := strings.TrimSpace(extractAuditTextFromEventStream(bodyText, auditTextModeFragment)); text != "" {
-			return text
+		return extractAuditTextFromEventStream(bodyText, auditTextModeFragment)
+	}
+	if captured {
+		if kind != "json" && !hasJSON {
+			return bodyText
 		}
-		return ""
-	case "json":
-		var body any
-		if common.Unmarshal([]byte(bodyText), &body) == nil {
-			if text := extractRepresentativeAuditText(body, auditTextModeSnapshot); text != "" {
-				return text
-			}
-			if text := strings.TrimSpace(extractRepresentativeAuditText(body, auditTextModeFragment)); text != "" {
-				return text
-			}
-		}
-		return ""
-	case "text", "":
-		if text := normalizeAuditTextValue(bodyText, auditTextModeSnapshot); text != "" {
-			return text
-		}
-	default:
-		if text := normalizeAuditTextValue(bodyText, auditTextModeSnapshot); text != "" {
-			return text
+		// Some earlier records stored a filtered body_json alongside the
+		// original body_text. A complete captured document takes precedence.
+		if value, err := common.DecodeJsonValue(strings.NewReader(bodyText)); err == nil {
+			bodyJSON, hasJSON = value, true
 		}
 	}
-	return normalizeAuditTextValue(common.Interface2String(payload["aggregated_text"]), auditTextModeSnapshot)
+	if hasJSON {
+		if text := extractRepresentativeAuditText(bodyJSON, auditTextModeSnapshot); text != "" {
+			return text
+		}
+		return extractRepresentativeAuditText(bodyJSON, auditTextModeFragment)
+	}
+	text, _ := payload["aggregated_text"].(string)
+	return text
 }
 
 func extractAuditTextFromEventStream(bodyText string, mode auditTextMode) string {
-	lines := strings.Split(bodyText, "\n")
-	parts := make([]string, 0)
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "data:") {
-			continue
+	bodyText = strings.ReplaceAll(bodyText, "\r\n", "\n")
+	bodyText = strings.ReplaceAll(bodyText, "\r", "\n")
+	var parts []string
+	for event := range strings.SplitSeq(bodyText, "\n\n") {
+		var data []string
+		for line := range strings.SplitSeq(event, "\n") {
+			if field, value, _ := strings.Cut(line, ":"); field == "data" {
+				data = append(data, strings.TrimPrefix(value, " "))
+			}
 		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		payload := strings.Join(data, "\n")
 		if payload == "" || payload == "[DONE]" {
 			continue
 		}
 		var item any
-		if common.Unmarshal([]byte(payload), &item) != nil {
+		if common.UnmarshalJsonStr(payload, &item) != nil {
+			if mode == auditTextModeFragment {
+				trimmed := strings.TrimSpace(payload)
+				if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
+					parts = append(parts, payload)
+				}
+			}
 			continue
 		}
 		if text := extractRepresentativeAuditText(item, mode); text != "" {
@@ -263,7 +257,7 @@ func extractRepresentativeAuditText(value any, mode auditTextMode) string {
 		}
 		return joinAuditTextParts(parts, "\n", true)
 	case string:
-		return normalizeAuditTextValue(item, mode)
+		return item
 	default:
 		return ""
 	}
@@ -320,25 +314,9 @@ func extractAuditTextFromField(key string, value any, mode auditTextMode) string
 		return extractAuditCompositeText(value, mode)
 	}
 	if _, ok := auditTextDirectStringKeys[normalizedKey]; ok {
-		return extractAuditDirectText(value, mode)
+		return extractRepresentativeAuditText(value, mode)
 	}
 	return extractAuditCompositeText(value, mode)
-}
-
-func extractAuditDirectText(value any, mode auditTextMode) string {
-	switch item := value.(type) {
-	case string:
-		if parsed := parseEmbeddedAuditJSON(item); parsed != nil {
-			if text := extractRepresentativeAuditText(parsed, mode); text != "" {
-				return text
-			}
-		}
-		return normalizeAuditTextValue(item, mode)
-	case []any, map[string]any:
-		return extractRepresentativeAuditText(value, mode)
-	default:
-		return ""
-	}
 }
 
 func extractAuditCompositeText(value any, mode auditTextMode) string {
@@ -361,52 +339,6 @@ func extractAuditCompositeText(value any, mode auditTextMode) string {
 	}
 }
 
-func parseEmbeddedAuditJSON(raw string) any {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil
-	}
-	if !strings.HasPrefix(raw, "{") && !strings.HasPrefix(raw, "[") {
-		return nil
-	}
-	var value any
-	if common.Unmarshal([]byte(raw), &value) != nil {
-		return nil
-	}
-	return value
-}
-
-func normalizeAuditTextValue(value string, mode auditTextMode) string {
-	if value == "" {
-		return ""
-	}
-	value = normalizeAuditTextEscapes(value)
-	if mode == auditTextModeFragment {
-		if strings.TrimSpace(value) == "[DONE]" {
-			return ""
-		}
-		return value
-	}
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" || trimmed == "[DONE]" {
-		return ""
-	}
-	return trimmed
-}
-
-func normalizeAuditTextEscapes(value string) string {
-	if !strings.Contains(value, `\`) {
-		return value
-	}
-	replacer := strings.NewReplacer(
-		`\r\n`, "\n",
-		`\n`, "\n",
-		`\r`, "\n",
-		`\t`, "\t",
-	)
-	return replacer.Replace(value)
-}
-
 func joinAuditTextParts(parts []string, separator string, dedupe bool) string {
 	if len(parts) == 0 {
 		return ""
@@ -425,9 +357,5 @@ func joinAuditTextParts(parts []string, separator string, dedupe bool) string {
 		}
 		result = append(result, part)
 	}
-	joined := strings.Join(result, separator)
-	if separator == "" && !dedupe {
-		return joined
-	}
-	return strings.TrimSpace(joined)
+	return strings.Join(result, separator)
 }

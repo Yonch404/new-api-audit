@@ -52,9 +52,8 @@ describe('common log audit preview', () => {
     vi.useRealTimers()
   })
 
-  test('renders only a bounded answer prefix for long audit text', () => {
-    const hiddenTail = 'TAIL_MUST_NOT_ENTER_THE_DOM'
-    const answerText = `${'回答内容'.repeat(100)}${hiddenTail}`
+  test('shows the preview exactly as returned by the logs endpoint', () => {
+    const answerText = `  ${'回答内容'.repeat(55)}\n  last line  `
 
     renderPreview(
       <CommonLogAuditPreview
@@ -69,16 +68,12 @@ describe('common log audit preview', () => {
 
     const preview = screen.getByRole('button', { name: 'Audit' })
     const previewText = preview.querySelector('span')
-    expect(preview).not.toHaveTextContent(hiddenTail)
-    expect(preview).toHaveAttribute('data-disable-active-scale')
-    expect(preview).toHaveClass('text-[13px]')
+    expect(preview.textContent).toBe(answerText)
     expect(previewText).toHaveClass(
       'line-clamp-2',
       'break-all',
-      'whitespace-normal'
+      'whitespace-pre-wrap'
     )
-    expect(preview.textContent).toMatch(/…$/)
-    expect([...(preview.textContent?.slice(0, -1) ?? '')]).toHaveLength(160)
   })
 
   test('opens the audit dialog when the answer preview is clicked', async () => {
@@ -104,7 +99,7 @@ describe('common log audit preview', () => {
   test('loads the full answer in a matching-size themed popup after a half-second hover', async () => {
     vi.useFakeTimers()
     const answerText = 'Short answer preview'
-    const fullAnswerText = `First complete answer line\nSecond complete answer line that is absent from the list preview.`
+    const fullAnswerText = '  First complete answer line\nSecond complete answer line.\n'
     getRequestAuditPayloadByRequestId.mockResolvedValue({
       success: true,
       data: { aggregated_text: fullAnswerText },

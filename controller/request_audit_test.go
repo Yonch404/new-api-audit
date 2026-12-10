@@ -2,6 +2,7 @@ package controller
 
 import (
 	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	"github.com/QuantumNous/new-api/model"
@@ -22,7 +23,7 @@ func TestBuildRequestAuditResponseExposesFourWireBoundaries(t *testing.T) {
 		}`),
 	}
 
-	response := buildRequestAuditResponse(audit, nil, true)
+	response := buildRequestAuditResponseWithSelection(audit, nil, requestAuditPayloadAll)
 	clientRequest, ok := response["client_request"].(map[string]any)
 	require.True(t, ok)
 	upstreamRequest, ok := response["upstream_request"].(map[string]any)
@@ -138,4 +139,35 @@ func TestBuildRequestAuditResponseTraceOmitsNestedWirePayloads(t *testing.T) {
 	assert.NotContains(t, trace, "upstream_response")
 	assert.NotContains(t, response, "upstream_request")
 	assert.NotContains(t, response, "upstream_response")
+}
+
+func TestRequestAuditReturnsCapturedTextAndReconstructsOnlyMissingText(t *testing.T) {
+	audit := &model.RequestAudit{
+		RequestPayload:  `{"body_kind":"form","body_form":{"value":["changed"]},"body_text":"value=a%20b&value=%2f"}`,
+		ResponsePayload: `{"body_kind":"json","body_json":{"message":"changed"},"body_text":" { \"message\": \"original\" }\n"}`,
+		TracePayload:    `{"upstream_request":{"body_json":{"id":9007199254740993}},"upstream_response":{"body_kind":"form","body_form":{"key":["a b","second"]}}}`,
+	}
+	result := buildRequestAuditResponseWithSelection(audit, nil, requestAuditPayloadAll)
+	for _, tc := range []struct {
+		section requestAuditPayloadSelection
+		text    string
+	}{
+		{requestAuditPayloadClientRequest, "value=a%20b&value=%2f"},
+		{requestAuditPayloadClientResponse, " { \"message\": \"original\" }\n"},
+		{requestAuditPayloadUpstreamRequest, `{"id":9007199254740993}`},
+		{requestAuditPayloadUpstreamResponse, "key=a+b&key=second"},
+	} {
+		t.Run(string(tc.section), func(t *testing.T) {
+			payload := result[string(tc.section)].(map[string]any)
+			assert.Equal(t, tc.text, payload["body_text"])
+			section := buildRequestAuditResponseWithSelection(audit, nil, tc.section)
+			assert.Equal(t, payload, section[string(tc.section)])
+		})
+	}
+	answer := buildRequestAuditResponseWithSelection(audit, nil, requestAuditPayloadAnswer)
+	assert.Equal(t, "original", answer["aggregated_text"])
+	clientResponse := result["client_response"].(map[string]any)
+	assert.Equal(t, map[string]any{"message": "original"}, clientResponse["body_json"])
+	clientRequest := result["client_request"].(map[string]any)
+	assert.Equal(t, url.Values{"value": {"a b", "/"}}, clientRequest["body_form"])
 }

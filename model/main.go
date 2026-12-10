@@ -644,46 +644,7 @@ func migrateTokenModelLimitsToText() error {
 }
 
 func migrateRequestAudits() error {
-	db := requestAuditDB()
-	if err := db.AutoMigrate(&RequestAudit{}); err != nil {
-		return err
-	}
-	if db.Dialector.Name() != "mysql" {
-		return nil
-	}
-
-	tableName := "request_audits"
-	columns := []string{"request_payload", "response_payload", "trace_payload"}
-
-	if !db.Migrator().HasTable(tableName) {
-		return nil
-	}
-
-	for _, columnName := range columns {
-		if !db.Migrator().HasColumn(&RequestAudit{}, columnName) {
-			continue
-		}
-
-		var columnType string
-		if err := db.Raw(`SELECT COLUMN_TYPE FROM information_schema.columns
-				WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?`,
-			tableName, columnName).Scan(&columnType).Error; err != nil {
-			common.SysLog(fmt.Sprintf("Warning: failed to query metadata for %s.%s: %v", tableName, columnName, err))
-		} else {
-			lowerType := strings.ToLower(columnType)
-			if lowerType == "mediumtext" || lowerType == "longtext" {
-				continue
-			}
-		}
-
-		alterSQL := fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s MEDIUMTEXT", tableName, columnName)
-		if err := db.Exec(alterSQL).Error; err != nil {
-			return fmt.Errorf("failed to migrate %s.%s to MEDIUMTEXT: %w", tableName, columnName, err)
-		}
-		common.SysLog(fmt.Sprintf("Successfully migrated %s.%s to MEDIUMTEXT", tableName, columnName))
-	}
-
-	return nil
+	return requestAuditDB().AutoMigrate(&RequestAudit{})
 }
 
 // migrateSubscriptionPlanPriceAmount migrates price_amount column from float/double to decimal(10,6)

@@ -85,7 +85,7 @@ func (RequestAuditPayload) GormDataType() string {
 
 func (RequestAuditPayload) GormDBDataType(db *gorm.DB, _ *schema.Field) string {
 	if db != nil && db.Dialector != nil && db.Dialector.Name() == "mysql" {
-		return "MEDIUMTEXT"
+		return "LONGTEXT"
 	}
 	return "TEXT"
 }
@@ -262,8 +262,9 @@ func ExtractAggregatedTextFromResponsePayload(raw string) string {
 	if strings.TrimSpace(raw) == "" {
 		return ""
 	}
-	var payload map[string]any
-	if err := common.Unmarshal([]byte(raw), &payload); err != nil {
+	value, err := common.DecodeJsonValue(strings.NewReader(raw))
+	payload, ok := value.(map[string]any)
+	if err != nil || !ok {
 		return ""
 	}
 	return ExtractAggregatedTextFromAuditPayload(payload)
@@ -298,14 +299,10 @@ func SetRequestAuditAggregatedTextPreviewFromStoredPayload(audit *RequestAudit) 
 }
 
 func buildRequestAuditAggregatedTextPreview(text string) string {
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return ""
-	}
 	runeCount := 0
 	for byteIndex := range text {
 		if runeCount == requestAuditAggregatedTextPreviewRuneLimit {
-			return strings.TrimSpace(text[:byteIndex]) + "..."
+			return text[:byteIndex] + "..."
 		}
 		runeCount++
 	}

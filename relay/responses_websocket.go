@@ -160,7 +160,7 @@ func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn, runner Res
 		s.workers.Wait()
 		rejected, idle, foreign := s.rejectedEvents.Load(), s.idleEvents.Load(), s.foreignEvents.Load()
 		if rejected+idle+foreign > 0 {
-			if err := service.RecordResponsesWSConnectionEvents(c, s.requestID, rejected, idle, foreign); err != nil {
+			if err := service.RecordResponsesWSConnectionEvents(c, s.requestID, client.Subprotocol(), rejected, idle, foreign); err != nil {
 				logger.LogError(c, common.LogText("request audit persist failed for %s: %s", s.requestID, err.Error()))
 			}
 		}
@@ -202,7 +202,7 @@ func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn, runner Res
 		}
 		requestID := fmt.Sprintf("%s-ws-%d", s.requestID, s.nextEventIndex)
 		s.nextEventIndex++
-		state.audit = service.BeginResponsesWSAudit(requestID, s.requestID, c.Request.URL.Path, envelope.EventID, streamID, s.nextEventIndex)
+		state.audit = service.BeginResponsesWSAudit(c, requestID, s.requestID, client.Subprotocol(), envelope.EventID, streamID, s.nextEventIndex)
 		s.workers.Go(func() { s.runRequest(state, kind, message, envelope, streamID, requestID) })
 	}
 }
@@ -448,9 +448,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			target, dialErr := relaychannel.DoWssRequest(adaptor, c, info, nil)
 			if dialErr != nil {
 				apiErr = service.NormalizeViolationFeeError(types.NewError(dialErr, types.ErrorCodeDoRequestFailed))
-				// Adaptor and network error text can contain a signed URL or
-				// credentials. The attempt retains the code and handshake status.
-				service.AppendRequestAuditAttempt(c, channel.Id, channel.Name, channel.Type, retry.GetRetry(), errors.New(string(apiErr.GetErrorCode())))
+				service.AppendRequestAuditAttempt(c, channel.Id, channel.Name, channel.Type, retry.GetRetry(), dialErr)
 				service.ResetStatusCode(apiErr, c.GetString("status_code_mapping"))
 				info.LastError = apiErr
 				decision := service.DecideRelayRetry(c, apiErr, common.RetryTimes-retry.GetRetry())
@@ -543,6 +541,11 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	}
 	idle := time.NewTimer(timeout)
 	defer idle.Stop()
+	observeFrame := func(incoming responsesWSMessage) {
+		idle.Reset(timeout)
+		info.SetFirstResponseTime()
+		state.audit.Frame(service.AuditUpstreamResponse, incoming.kind, incoming.body)
+	}
 	accepted := false
 	var pendingControl []byte
 	var sentControl []byte
@@ -551,7 +554,6 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	for {
 		select {
 		case incoming := <-state.inbox:
-			idle.Reset(timeout)
 			if incoming.err != nil {
 				if s.ctx.Err() != nil {
 					continue // Shutdown interrupted the target reader.
@@ -564,13 +566,13 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				ConsumeResponsesQuota(c, info, accumulator.Finish())
 				return nil
 			}
-			info.SetFirstResponseTime()
 			var event struct {
 				dto.ResponsesStreamResponse
-				StreamID string `json:"stream_id"`
+				StreamID   string `json:"stream_id"`
+				ResponseID string `json:"response_id"`
 			}
 			if err := common.Unmarshal(incoming.body, &event); err != nil {
-				state.audit.Frame(service.AuditUpstreamResponse, incoming.kind, incoming.body)
+				observeFrame(incoming)
 				info.StreamStatus.RecordError("invalid upstream websocket event")
 			} else {
 				if event.Type != "error" && event.StreamID != "" && event.StreamID != create.StreamID {
@@ -580,26 +582,20 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					}
 					continue
 				}
-				// A repeated terminal from the previous response must never finish
-				// a subsequent request on this persistent connection.
-				if event.Response != nil && event.Response.ID != "" && event.Response.ID == s.lastResponseID {
-					s.foreignEvents.Add(1)
-					continue
-				}
 				if event.Type == "error" {
 					var rejection responsesWSErrorEvent
 					_ = common.Unmarshal(incoming.body, &rejection)
-					if rejection.ResponseID != "" && rejection.ResponseID == s.lastResponseID {
+					terminal, ambiguous, controlError := responsesWSErrorEndsRequest(rejection, create.StreamID, responseID, sentControl)
+					if !controlError && rejection.ResponseID != "" && rejection.ResponseID == s.lastResponseID {
 						s.foreignEvents.Add(1)
 						continue
 					}
-					terminal, ambiguous, controlError := responsesWSErrorEndsRequest(rejection, create.StreamID, responseID, sentControl)
 					if !terminal {
 						if !controlError {
 							s.foreignEvents.Add(1)
 						}
 						if controlError {
-							state.audit.Frame(service.AuditUpstreamResponse, incoming.kind, incoming.body)
+							observeFrame(incoming)
 						}
 						// A stopped response sends nothing more before its error.
 						if stopErr != nil {
@@ -622,9 +618,10 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 						}
 						continue
 					}
-					state.audit.Frame(service.AuditUpstreamResponse, incoming.kind, incoming.body)
+					observeFrame(incoming)
 					state.setUpstreamOutcome("error")
 					state.audit.SetReference("response_id", rejection.ResponseID)
+					s.lastResponseID = cmp.Or(responseID, rejection.ResponseID, s.lastResponseID)
 					state.status = rejection.Status
 					if accepted {
 						if rejection.Error != nil {
@@ -636,7 +633,6 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 						}
 						accumulator.Observe(&event.ResponsesStreamResponse, incoming.body)
 						info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
-						s.lastResponseID = responseID
 						state.terminal = terminalOf(incoming)
 						if ambiguous {
 							state.closeCode = websocket.CloseInternalServerErr
@@ -655,18 +651,28 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					}
 					return rejected
 				}
-				state.audit.Frame(service.AuditUpstreamResponse, incoming.kind, incoming.body)
 				if strings.HasPrefix(event.Type, "response.") {
+					eventResponseID := event.ResponseID
+					if event.Response != nil {
+						eventResponseID = cmp.Or(event.Response.ID, eventResponseID)
+					}
+					// An explicit foreign ID must not contribute text, settle quota
+					// or complete the active turn, even on the same stream.
+					if eventResponseID != "" && (eventResponseID == s.lastResponseID || responseID != "" && responseID != eventResponseID) {
+						s.foreignEvents.Add(1)
+						continue
+					}
 					if !accepted {
 						// Like HTTP, bind the session only once upstream accepted the request.
 						service.RecordChannelAffinity(c, s.lockedChannelID)
 					}
 					accepted = true
-					if event.Response != nil && event.Response.ID != "" {
-						responseID = event.Response.ID
+					if eventResponseID != "" {
+						responseID = eventResponseID
 						state.audit.SetReference("response_id", responseID)
 					}
 				}
+				observeFrame(incoming)
 				accumulator.Observe(&event.ResponsesStreamResponse, incoming.body)
 			}
 			switch event.Type {
@@ -683,9 +689,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				if outcome == "completed" {
 					state.status = http.StatusOK
 				}
-				if event.Response != nil {
-					s.lastResponseID = event.Response.ID
-				}
+				s.lastResponseID = cmp.Or(responseID, s.lastResponseID)
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 				state.terminal = terminalOf(incoming)
 				ConsumeResponsesQuota(c, info, accumulator.Finish())
@@ -780,7 +784,9 @@ func responsesWSErrorEndsRequest(event responsesWSErrorEvent, streamID, response
 		if event.ResponseID != "" && event.ResponseID == pending.ResponseID && event.ResponseID != responseID {
 			return false, false, true
 		}
-		if (event.StreamID == "" || event.StreamID == pending.StreamID) && event.Error != nil && event.Error.Type == "invalid_request_error" {
+		matchesStream := event.StreamID == "" || event.StreamID == pending.StreamID
+		matchesTarget := event.ResponseID == "" || event.ResponseID == cmp.Or(pending.ResponseID, responseID)
+		if matchesStream && matchesTarget && event.Error != nil && event.Error.Type == "invalid_request_error" {
 			switch event.Error.Code {
 			case "response_not_found", "response_not_active", "response_already_completed":
 				return false, false, true

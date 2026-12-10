@@ -9,8 +9,11 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
@@ -38,6 +41,8 @@ type requestAuditState struct {
 	RelayInfo               *relaycommon.RelayInfo
 	Writer                  *auditResponseWriter
 	UpstreamResponseCapture *auditBodyCapture
+	pendingHTTPAttempt      bool
+	failedHTTPAttempt       map[string]any
 }
 
 func ensureRequestAuditState(state *requestAuditState) *requestAuditState {
@@ -72,10 +77,13 @@ type auditResponseWriter struct {
 	maxBytes     int
 	truncated    bool
 	firstWriteAt time.Time
+	writeFailed  bool
 }
 
 type auditBodyCapture struct {
 	io.ReadCloser
+	closed     atomic.Bool
+	payload    map[string]any
 	buffer     bytes.Buffer
 	totalBytes int64
 	maxBytes   int
@@ -87,7 +95,16 @@ func (c *auditBodyCapture) Read(data []byte) (int, error) {
 	if read > 0 {
 		c.capture(data[:read])
 	}
+	if err != nil && err != io.EOF && !c.closed.Load() {
+		c.payload["transport_error"] = err.Error()
+	}
 	return read, err
+}
+
+func (c *auditBodyCapture) Close() error {
+	// Stream cleanup closes the body to interrupt an in-flight Read.
+	c.closed.Store(true)
+	return c.ReadCloser.Close()
 }
 
 func (c *auditBodyCapture) capture(data []byte) {
@@ -95,7 +112,7 @@ func (c *auditBodyCapture) capture(data []byte) {
 		return
 	}
 	c.totalBytes += int64(len(data))
-	if c.maxBytes <= 0 || c.truncated {
+	if c.truncated {
 		return
 	}
 	remaining := c.maxBytes - c.buffer.Len()
@@ -116,13 +133,17 @@ func (w *auditResponseWriter) Unwrap() http.ResponseWriter {
 }
 
 func (w *auditResponseWriter) Write(data []byte) (int, error) {
-	w.capture(data)
-	return w.ResponseWriter.Write(data)
+	n, err := w.ResponseWriter.Write(data)
+	w.writeFailed = w.writeFailed || err != nil || n != len(data)
+	w.capture(data[:n])
+	return n, err
 }
 
 func (w *auditResponseWriter) WriteString(s string) (int, error) {
-	w.capture(common.StringToByteSlice(s))
-	return w.ResponseWriter.WriteString(s)
+	n, err := w.ResponseWriter.WriteString(s)
+	w.writeFailed = w.writeFailed || err != nil || n != len(s)
+	w.capture(common.StringToByteSlice(s[:n]))
+	return n, err
 }
 
 func (w *auditResponseWriter) capture(data []byte) {
@@ -133,7 +154,7 @@ func (w *auditResponseWriter) capture(data []byte) {
 		w.firstWriteAt = time.Now()
 	}
 	w.totalBytes += int64(len(data))
-	if w.maxBytes <= 0 || w.truncated {
+	if w.truncated {
 		return
 	}
 	remaining := w.maxBytes - w.buffer.Len()
@@ -185,7 +206,7 @@ func BeginRequestAudit(c *gin.Context, routeGroup string) *requestAuditState {
 		requestID = common.GetTimeString() + common.GetRandomString(8)
 		c.Set(common.RequestIdKey, requestID)
 	}
-	state := &requestAuditState{
+	state := ensureRequestAuditState(&requestAuditState{
 		Audit: &model.RequestAudit{
 			RequestID:  requestID,
 			CreatedAt:  common.GetTimestamp(),
@@ -201,12 +222,7 @@ func BeginRequestAudit(c *gin.Context, routeGroup string) *requestAuditState {
 			TokenId:    c.GetInt("token_id"),
 			TokenName:  c.GetString("token_name"),
 		},
-		RequestPayload:          make(map[string]any),
-		UpstreamRequestPayload:  make(map[string]any),
-		UpstreamResponsePayload: make(map[string]any),
-		ResponsePayload:         make(map[string]any),
-		TracePayload:            make(map[string]any),
-	}
+	})
 	state.Writer = &auditResponseWriter{
 		ResponseWriter: c.Writer,
 		maxBytes:       getRequestAuditMaxTextBytes(),
@@ -230,7 +246,7 @@ func GetRequestAuditState(c *gin.Context) *requestAuditState {
 }
 
 func CaptureRequestAuditRelayInfo(c *gin.Context, info *relaycommon.RelayInfo) {
-	state := ensureRequestAuditState(GetRequestAuditState(c))
+	state := GetRequestAuditState(c)
 	if state == nil || info == nil {
 		return
 	}
@@ -292,43 +308,50 @@ func CaptureRequestAuditRelayInfo(c *gin.Context, info *relaycommon.RelayInfo) {
 		state.Audit.ChannelName = c.GetString("channel_name")
 		state.Audit.ChannelType = info.ChannelType
 		channel := map[string]any{
-			"channel_id":              info.ChannelId,
-			"channel_name":            c.GetString("channel_name"),
-			"channel_type":            info.ChannelType,
-			"channel_is_multi_key":    info.ChannelIsMultiKey,
-			"channel_multi_key_index": info.ChannelMultiKeyIndex,
-			"api_type":                info.ApiType,
-			"api_version":             info.ApiVersion,
-			"organization":            info.Organization,
-			"upstream_model_name":     info.UpstreamModelName,
-			"is_model_mapped":         info.IsModelMapped,
-		}
-		// Custom overrides may contain credentials under provider-specific keys.
-		// The WebSocket handshake records its own allowlisted protocol metadata.
-		if state.Audit.RouteGroup != "responses_websocket" {
-			channel["channel_base_url"] = info.ChannelBaseUrl
-			channel["headers_override"] = sanitizeObject(info.HeadersOverride)
-			channel["runtime_headers_override"] = sanitizeObject(info.RuntimeHeadersOverride)
-			channel["param_override"] = sanitizeObject(info.ParamOverride)
+			"channel_id":               info.ChannelId,
+			"channel_name":             c.GetString("channel_name"),
+			"channel_type":             info.ChannelType,
+			"channel_is_multi_key":     info.ChannelIsMultiKey,
+			"channel_multi_key_index":  info.ChannelMultiKeyIndex,
+			"api_type":                 info.ApiType,
+			"api_version":              info.ApiVersion,
+			"organization":             info.Organization,
+			"upstream_model_name":      info.UpstreamModelName,
+			"is_model_mapped":          info.IsModelMapped,
+			"channel_base_url":         info.ChannelBaseUrl,
+			"headers_override":         info.HeadersOverride,
+			"runtime_headers_override": info.RuntimeHeadersOverride,
+			"param_override":           info.ParamOverride,
 		}
 		state.TracePayload["channel"] = channel
 	}
 }
 
 func CaptureRequestAuditUpstreamRequest(c *gin.Context, req *http.Request) {
-	state := ensureRequestAuditState(GetRequestAuditState(c))
+	state := GetRequestAuditState(c)
 	if state == nil || req == nil {
 		return
 	}
 
+	// The last wire exchange stays in the top-level detail. Move a failed
+	// exchange into its own attempt only when another request replaces it.
+	if previous := state.failedHTTPAttempt; previous != nil {
+		previous["upstream_request"] = state.UpstreamRequestPayload
+		if len(state.UpstreamResponsePayload) > 0 {
+			finalizeRequestAuditUpstreamResponse(state)
+			previous["upstream_response"] = state.UpstreamResponsePayload
+		}
+		state.failedHTTPAttempt = nil
+	}
+	state.pendingHTTPAttempt = true
 	payload := map[string]any{
 		"method":       req.Method,
-		"headers":      sanitizeHeaders(req.Header),
+		"headers":      auditHeaders(req.Header),
 		"content_type": req.Header.Get("Content-Type"),
 	}
 	if req.URL != nil {
-		payload["url"] = requestAuditURL(req.URL)
-		payload["query"] = sanitizeQuery(req.URL.Query())
+		payload["url"] = req.URL.String()
+		payload["query"] = req.URL.Query()
 	}
 	state.UpstreamRequestPayload = payload
 	state.UpstreamResponsePayload = make(map[string]any)
@@ -338,14 +361,19 @@ func CaptureRequestAuditUpstreamRequest(c *gin.Context, req *http.Request) {
 		payload["body_kind"] = "none"
 		return
 	}
-	if req.ContentLength >= 0 {
-		payload["body_size"] = req.ContentLength
+	size := req.ContentLength
+	if size == 0 && req.Body != http.NoBody {
+		// net/http also uses zero for a stream whose length is unknown.
+		size = -1
+	}
+	if size >= 0 {
+		payload["body_size"] = size
 	}
 	contentType := req.Header.Get("Content-Type")
 	if isBinaryContentType(contentType) || strings.Contains(strings.ToLower(contentType), "multipart/form-data") {
 		payload["body_kind"] = "binary"
 		payload["body_meta"] = map[string]any{
-			"size":         req.ContentLength,
+			"size":         size,
 			"content_type": contentType,
 		}
 		return
@@ -369,11 +397,10 @@ func CaptureRequestAuditUpstreamRequest(c *gin.Context, req *http.Request) {
 		payload["body_error"] = err.Error()
 		return
 	}
-	totalBytes := req.ContentLength
-	if totalBytes < 0 {
-		totalBytes = int64(len(bodyBytes))
+	if size < 0 && !truncated {
+		size = int64(len(bodyBytes))
 	}
-	populateAuditBody(payload, bodyBytes, totalBytes, truncated, contentType)
+	populateAuditBody(payload, bodyBytes, size, truncated, contentType)
 	if bodyJSON, ok := payload["body_json"].(map[string]any); ok {
 		if modelName, ok := bodyJSON["model"].(string); ok && strings.TrimSpace(modelName) != "" {
 			state.Audit.UpstreamModelName = strings.TrimSpace(modelName)
@@ -381,15 +408,22 @@ func CaptureRequestAuditUpstreamRequest(c *gin.Context, req *http.Request) {
 	}
 }
 
+func CaptureRequestAuditHTTPTransportError(c *gin.Context, err error) {
+	state := GetRequestAuditState(c)
+	if state != nil && state.pendingHTTPAttempt && err != nil {
+		state.UpstreamResponsePayload["transport_error"] = err.Error()
+	}
+}
+
 func CaptureRequestAuditUpstreamResponse(c *gin.Context, resp *http.Response) {
-	state := ensureRequestAuditState(GetRequestAuditState(c))
+	state := GetRequestAuditState(c)
 	if state == nil || resp == nil {
 		return
 	}
 	payload := map[string]any{
 		"status_code":  resp.StatusCode,
 		"status":       resp.Status,
-		"headers":      sanitizeHeaders(resp.Header),
+		"headers":      auditHeaders(resp.Header),
 		"content_type": resp.Header.Get("Content-Type"),
 	}
 	if resp.ContentLength >= 0 {
@@ -402,6 +436,7 @@ func CaptureRequestAuditUpstreamResponse(c *gin.Context, resp *http.Response) {
 	}
 	capture := &auditBodyCapture{
 		ReadCloser: resp.Body,
+		payload:    payload,
 		maxBytes:   getRequestAuditMaxTextBytes(),
 	}
 	state.UpstreamResponseCapture = capture
@@ -421,15 +456,31 @@ func AppendRequestAuditAttempt(c *gin.Context, channelID int, channelName string
 		"channel_type": channelType,
 	}
 	if err != nil {
-		entry["error"] = err.Error()
+		if message := err.Error(); message != "" {
+			entry["error"] = message
+		}
 	}
-	if handshake, ok := state.TracePayload["upstream_handshake"]; ok {
+	if state.pendingHTTPAttempt {
+		state.pendingHTTPAttempt = false
+		if transportError, ok := state.UpstreamResponsePayload["transport_error"].(string); ok {
+			entry["error"] = transportError
+		}
+		statusCode, _ := state.UpstreamResponsePayload["status_code"].(int)
+		if _, failed := entry["error"]; failed || statusCode >= http.StatusMultipleChoices {
+			entry["url"] = state.UpstreamRequestPayload["url"]
+			state.failedHTTPAttempt = entry
+		}
+	}
+	if handshake, ok := state.TracePayload["upstream_handshake"].(map[string]any); ok {
 		entry["handshake"] = handshake
+		if dialError, ok := handshake["error"].(string); ok {
+			entry["error"] = dialError
+		}
 		delete(state.TracePayload, "upstream_handshake")
 	}
 	attempts = append(attempts, entry)
 	state.TracePayload["attempts"] = attempts
-	state.Audit.RetryCount = len(attempts)
+	state.Audit.RetryCount = len(attempts) - 1
 }
 
 func SetRequestAuditTaskID(c *gin.Context, taskID string) {
@@ -618,9 +669,35 @@ func syncRequestAuditRelayInfo(state *requestAuditState) {
 	}
 }
 
+type auditClientInputKey struct{}
+
+type auditClientInput struct {
+	headers http.Header
+	url     url.URL
+}
+
+// PreserveRequestAuditInput saves the client values before middleware converts
+// a vendor credential, removes a query parameter or decompresses a request.
+func PreserveRequestAuditInput(c *gin.Context) {
+	if !ShouldEnableRequestAudit() {
+		return
+	}
+	ctx := c.Request.Context()
+	if ctx.Value(auditClientInputKey{}) == nil {
+		input := auditClientInput{headers: c.Request.Header.Clone(), url: *c.Request.URL}
+		c.Request = c.Request.WithContext(context.WithValue(ctx, auditClientInputKey{}, input))
+	}
+}
+
 func captureRequestAuditRequest(c *gin.Context, state *requestAuditState) {
-	state.RequestPayload["headers"] = sanitizeHeaders(c.Request.Header)
-	state.RequestPayload["query"] = sanitizeQuery(c.Request.URL.Query())
+	headers, requestURL := c.Request.Header, c.Request.URL
+	if snapshot, ok := c.Request.Context().Value(auditClientInputKey{}).(auditClientInput); ok {
+		headers, requestURL = snapshot.headers, &snapshot.url
+	}
+	state.RequestPayload["headers"] = auditHeaders(headers)
+	state.RequestPayload["url"] = requestURL.String()
+	state.RequestPayload["host"] = c.Request.Host
+	state.RequestPayload["query"] = requestURL.Query()
 	state.RequestPayload["remote_ip"] = c.ClientIP()
 	contentType := c.ContentType()
 	state.RequestPayload["content_type"] = contentType
@@ -636,7 +713,8 @@ func captureRequestAuditRequest(c *gin.Context, state *requestAuditState) {
 			return
 		}
 		state.RequestPayload["body_kind"] = "multipart"
-		state.RequestPayload["body_form"] = sanitizeMultipartValues(form)
+		defer form.RemoveAll()
+		state.RequestPayload["body_form"], state.RequestPayload["body_truncated"] = auditMultipartValues(form)
 		state.RequestPayload["body_files"] = extractMultipartFiles(form)
 		return
 	}
@@ -646,90 +724,42 @@ func captureRequestAuditRequest(c *gin.Context, state *requestAuditState) {
 		state.RequestPayload["body_error"] = err.Error()
 		return
 	}
-	bodyBytes, err := storage.Bytes()
+	// Relay handlers may read the body directly after the audit hook. The
+	// snapshot uses an independent cursor, including for disk-backed uploads.
+	c.Request.Body = io.NopCloser(storage)
+	if isBinaryContentType(contentType) {
+		populateAuditBody(state.RequestPayload, nil, storage.Size(), false, contentType)
+		return
+	}
+	body, err := storage.NewReader()
 	if err != nil {
 		state.RequestPayload["body_kind"] = "unavailable"
 		state.RequestPayload["body_error"] = err.Error()
 		return
 	}
-	state.RequestPayload["body_size"] = len(bodyBytes)
-	if len(bodyBytes) == 0 {
-		state.RequestPayload["body_kind"] = "empty"
+	defer body.Close()
+	bodyBytes, truncated, err := readAuditBody(body)
+	if err != nil {
+		state.RequestPayload["body_kind"] = "unavailable"
+		state.RequestPayload["body_error"] = err.Error()
 		return
 	}
-	if isBinaryContentType(contentType) {
-		state.RequestPayload["body_kind"] = "binary"
-		state.RequestPayload["body_meta"] = map[string]any{
-			"size":         len(bodyBytes),
-			"content_type": contentType,
-		}
-		return
-	}
-	text := truncateAuditText(string(bodyBytes))
-	state.RequestPayload["body_text"] = text
-	if strings.Contains(contentType, "application/x-www-form-urlencoded") {
-		if values, err := url.ParseQuery(string(bodyBytes)); err == nil {
-			state.RequestPayload["body_kind"] = "form"
-			state.RequestPayload["body_form"] = sanitizeQuery(values)
-			return
-		}
-	}
-	var payload any
-	if common.Unmarshal(bodyBytes, &payload) == nil {
-		state.RequestPayload["body_kind"] = "json"
-		state.RequestPayload["body_json"] = sanitizeObject(payload)
-		return
-	}
-	state.RequestPayload["body_kind"] = "text"
+	populateAuditBody(state.RequestPayload, bodyBytes, storage.Size(), truncated, contentType)
 }
 
 func captureRequestAuditResponse(c *gin.Context, state *requestAuditState) {
-	state.ResponsePayload["headers"] = sanitizeHeaders(c.Writer.Header())
+	state.ResponsePayload["headers"] = auditHeaders(c.Writer.Header())
 	contentType := c.Writer.Header().Get("Content-Type")
 	state.ResponsePayload["content_type"] = contentType
 	if state.Writer == nil {
 		state.ResponsePayload["body_kind"] = "unknown"
 		return
 	}
-	state.ResponsePayload["body_size"] = state.Writer.totalBytes
-	state.ResponsePayload["body_truncated"] = state.Writer.truncated
-	bodyBytes := state.Writer.Bytes()
-	if len(bodyBytes) == 0 {
-		if isBinaryContentType(contentType) {
-			state.ResponsePayload["body_kind"] = "binary"
-			state.ResponsePayload["body_meta"] = map[string]any{
-				"size":         state.Writer.totalBytes,
-				"content_type": contentType,
-			}
-			return
-		}
-		state.ResponsePayload["body_kind"] = "empty"
-		return
+	if state.Writer.writeFailed {
+		state.Audit.Success = false
+		state.TracePayload["client_write_failed"] = true
 	}
-	if isBinaryContentType(contentType) {
-		state.ResponsePayload["body_kind"] = "binary"
-		state.ResponsePayload["body_meta"] = map[string]any{
-			"size":         state.Writer.totalBytes,
-			"content_type": contentType,
-			"captured":     len(bodyBytes),
-		}
-		return
-	}
-	rawText := truncateAuditText(string(bodyBytes))
-	if strings.Contains(contentType, "text/event-stream") {
-		state.ResponsePayload["body_kind"] = "event_stream"
-		state.ResponsePayload["body_text"] = rawText
-		return
-	}
-	var payload any
-	if common.Unmarshal(bodyBytes, &payload) == nil {
-		state.ResponsePayload["body_kind"] = "json"
-		state.ResponsePayload["body_text"] = rawText
-		state.ResponsePayload["body_json"] = sanitizeObject(payload)
-		return
-	}
-	state.ResponsePayload["body_kind"] = "text"
-	state.ResponsePayload["body_text"] = rawText
+	populateAuditBody(state.ResponsePayload, state.Writer.Bytes(), state.Writer.totalBytes, state.Writer.truncated, contentType)
 }
 
 func finalizeRequestAuditUpstreamResponse(state *requestAuditState) {
@@ -754,18 +784,17 @@ func finalizeRequestAuditUpstreamResponse(state *requestAuditState) {
 }
 
 func readAuditBody(reader io.Reader) ([]byte, bool, error) {
-	maxBytes := getRequestAuditMaxTextBytes()
-	if maxBytes <= 0 {
-		return nil, false, nil
+	limit := max(0, getRequestAuditMaxTextBytes())
+	body, err := io.ReadAll(io.LimitReader(reader, int64(limit)))
+	if err != nil || len(body) < limit {
+		return body, false, err
 	}
-	body, err := io.ReadAll(io.LimitReader(reader, int64(maxBytes)+1))
-	if err != nil {
-		return nil, false, err
+	var extra [1]byte
+	n, err := io.ReadFull(reader, extra[:])
+	if err == io.EOF {
+		err = nil
 	}
-	if len(body) <= maxBytes {
-		return body, false, nil
-	}
-	return body[:maxBytes], true, nil
+	return body, n > 0, err
 }
 
 func populateAuditBody(payload map[string]any, bodyBytes []byte, totalBytes int64, truncated bool, contentType string) {
@@ -774,105 +803,81 @@ func populateAuditBody(payload map[string]any, bodyBytes []byte, totalBytes int6
 	}
 	payload["body_size"] = totalBytes
 	payload["body_truncated"] = truncated
+	if isBinaryContentType(contentType) {
+		payload["body_kind"] = "binary"
+		payload["body_meta"] = map[string]any{"size": totalBytes, "content_type": contentType}
+		return
+	}
 	if len(bodyBytes) == 0 {
-		if isBinaryContentType(contentType) {
-			payload["body_kind"] = "binary"
-			payload["body_meta"] = map[string]any{
-				"size":         totalBytes,
-				"content_type": contentType,
-			}
-			return
-		}
 		payload["body_kind"] = "empty"
 		return
 	}
-	if isBinaryContentType(contentType) {
-		payload["body_kind"] = "binary"
-		payload["body_meta"] = map[string]any{
-			"size":         totalBytes,
-			"content_type": contentType,
-			"captured":     len(bodyBytes),
+	// The byte limit is applied while reading. Avoid an incomplete UTF-8
+	// sequence at the cutoff, which would be replaced by JSON encoding.
+	text := bodyBytes
+	if truncated && len(text) > 0 {
+		start := len(text) - 1
+		for start > 0 && !utf8.RuneStart(text[start]) {
+			start--
+		}
+		if !utf8.FullRune(text[start:]) {
+			text = text[:start]
+		}
+	}
+	payload["body_text"] = string(text)
+	contentType = strings.ToLower(contentType)
+	if strings.Contains(contentType, "text/event-stream") {
+		payload["body_kind"] = "event_stream"
+		return
+	}
+	if strings.Contains(contentType, "application/x-www-form-urlencoded") {
+		payload["body_kind"] = "form"
+		if !truncated {
+			if values, err := url.ParseQuery(string(bodyBytes)); err == nil {
+				payload["body_form"] = values
+			}
 		}
 		return
 	}
-	rawText := truncateAuditText(string(bodyBytes))
-	if strings.Contains(strings.ToLower(contentType), "text/event-stream") {
-		payload["body_kind"] = "event_stream"
-		payload["body_text"] = rawText
-		return
+	if !truncated {
+		if value, err := common.DecodeJsonValue(bytes.NewReader(bodyBytes)); err == nil {
+			payload["body_kind"] = "json"
+			payload["body_json"] = value
+			return
+		}
 	}
-	var bodyJSON any
-	if common.Unmarshal(bodyBytes, &bodyJSON) == nil {
+	trimmed := bytes.TrimSpace(bodyBytes)
+	if strings.Contains(contentType, "json") || bytes.HasPrefix(trimmed, []byte("{")) || bytes.HasPrefix(trimmed, []byte("[")) {
 		payload["body_kind"] = "json"
-		payload["body_json"] = sanitizeObject(bodyJSON)
 		return
 	}
 	payload["body_kind"] = "text"
-	payload["body_text"] = rawText
 }
 
-func requestAuditURL(value *url.URL) string {
-	if value == nil {
-		return ""
-	}
-	return value.Scheme + "://" + value.Host + value.EscapedPath()
-}
-
-func sanitizeHeaders(headers http.Header) map[string]string {
-	if len(headers) == 0 {
-		return map[string]string{}
-	}
-	result := make(map[string]string, len(headers))
-	for key := range headers {
-		value := strings.TrimSpace(headers.Get(key))
-		if value == "" {
-			continue
+func auditHeaders(headers http.Header) map[string]any {
+	result := make(map[string]any, len(headers))
+	for key, values := range headers {
+		if len(values) == 1 {
+			result[key] = values[0]
+		} else {
+			result[key] = slices.Clone(values)
 		}
-		if isSensitiveKey(key) {
-			result[key] = maskSecret(value)
-			continue
-		}
-		result[key] = truncateAuditText(value)
 	}
 	return result
 }
 
-func sanitizeQuery(values url.Values) map[string]any {
-	if len(values) == 0 {
-		return map[string]any{}
-	}
-	result := make(map[string]any, len(values))
-	for key, value := range values {
-		if isSensitiveKey(key) {
-			masked := make([]string, 0, len(value))
-			for _, item := range value {
-				masked = append(masked, maskSecret(item))
-			}
-			result[key] = masked
-			continue
-		}
-		items := make([]string, 0, len(value))
-		for _, item := range value {
-			items = append(items, truncateAuditText(item))
-		}
-		result[key] = items
-	}
-	return result
-}
-
-func sanitizeMultipartValues(form *multipart.Form) map[string]any {
-	if form == nil {
-		return map[string]any{}
-	}
-	result := make(map[string]any, len(form.Value))
+func auditMultipartValues(form *multipart.Form) (map[string][]string, bool) {
+	remaining := max(0, getRequestAuditMaxTextBytes())
 	for key, values := range form.Value {
-		sanitized := make([]any, 0, len(values))
+		remaining -= len(key)
 		for _, value := range values {
-			sanitized = append(sanitized, sanitizePayloadValue(key, value))
+			remaining -= len(value)
+			if remaining < 0 {
+				return nil, true
+			}
 		}
-		result[key] = sanitized
 	}
-	return result
+	return form.Value, false
 }
 
 func extractMultipartFiles(form *multipart.Form) []map[string]any {
@@ -895,124 +900,6 @@ func extractMultipartFiles(form *multipart.Form) []map[string]any {
 	return files
 }
 
-func sanitizeObject(value any) any {
-	return sanitizePayloadByKey("", value)
-}
-
-func sanitizePayloadByKey(key string, value any) any {
-	switch item := value.(type) {
-	case map[string]any:
-		result := make(map[string]any, len(item))
-		eventType, _ := item["type"].(string)
-		for k, v := range item {
-			text, ok := v.(string)
-			if !ok {
-				result[k] = sanitizePayloadByKey(k, v)
-				continue
-			}
-			switch {
-			case isAuditMediaField(key, eventType, k):
-				result[k] = map[string]any{"omitted": true, "reason": "binary_or_base64", "size": len(text), "field": k}
-			// Protocol-declared output text may be a long word or identifier.
-			case (eventType == "output_text" || eventType == "response.output_text.done") && k == "text",
-				eventType == "response.output_text.delta" && k == "delta":
-				if strings.HasPrefix(strings.TrimSpace(text), "data:") {
-					result[k] = sanitizeStringValue(k, text)
-				} else {
-					result[k] = truncateAuditText(text)
-				}
-			default:
-				result[k] = sanitizeStringValue(k, text)
-			}
-		}
-		return result
-	case []any:
-		result := make([]any, 0, len(item))
-		for _, v := range item {
-			result = append(result, sanitizePayloadByKey(key, v))
-		}
-		return result
-	default:
-		return sanitizePayloadValue(key, item)
-	}
-}
-
-func isAuditMediaField(parent, eventType, field string) bool {
-	switch field {
-	case "file_data", "partial_image_b64", "b64_json":
-		return true
-	case "data":
-		return parent == "input_audio" || parent == "audio" || eventType == "input_audio"
-	case "delta":
-		return eventType == "response.audio.delta" || eventType == "response.output_audio.delta"
-	case "result":
-		return eventType == "image_generation_call"
-	}
-	return false
-}
-
-func sanitizePayloadValue(key string, value any) any {
-	switch item := value.(type) {
-	case string:
-		return sanitizeStringValue(key, item)
-	default:
-		return item
-	}
-}
-
-func sanitizeStringValue(key, value string) any {
-	if isSensitiveKey(key) {
-		return maskSecret(value)
-	}
-	if isBinaryLikeField(key, value) {
-		return map[string]any{
-			"omitted": true,
-			"reason":  "binary_or_base64",
-			"size":    len(value),
-			"field":   key,
-		}
-	}
-	return truncateAuditText(value)
-}
-
-func isSensitiveKey(key string) bool {
-	normalized := strings.ToLower(strings.TrimSpace(key))
-	switch normalized {
-	case "authorization", "proxy-authorization", "cookie", "set-cookie", "sec-websocket-key", "sec-websocket-protocol", "api-key", "access_token", "signature", "x-amz-signature", "x-api-key", "x-goog-api-key", "mj-api-secret", "key", "api_key":
-		return true
-	default:
-		return false
-	}
-}
-
-func maskSecret(value string) string {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return ""
-	}
-	if len(value) <= 8 {
-		return "****"
-	}
-	return value[:4] + "****" + value[len(value)-4:]
-}
-
-func isBinaryLikeField(key, value string) bool {
-	lowerKey := strings.ToLower(key)
-	if strings.HasPrefix(strings.TrimSpace(value), "data:") {
-		return true
-	}
-	if strings.Contains(lowerKey, "base64") || strings.Contains(lowerKey, "image") || strings.Contains(lowerKey, "audio") || strings.Contains(lowerKey, "video") || strings.Contains(lowerKey, "file") {
-		if len(value) > 128 {
-			return true
-		}
-	}
-	if len(value) < 256 {
-		return false
-	}
-	trimmed := strings.Trim(value, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=\r\n")
-	return len(trimmed) == 0
-}
-
 func isBinaryContentType(contentType string) bool {
 	contentType = strings.ToLower(strings.TrimSpace(contentType))
 	switch {
@@ -1033,23 +920,15 @@ func isBinaryContentType(contentType string) bool {
 	}
 }
 
-func truncateAuditText(text string) string {
-	maxBytes := getRequestAuditMaxTextBytes()
-	if maxBytes <= 0 || len(text) <= maxBytes {
-		return text
-	}
-	return text[:maxBytes] + "\n...[truncated]"
-}
-
 func safeParseJSON(raw string) any {
 	if strings.TrimSpace(raw) == "" {
 		return nil
 	}
-	var value any
-	if err := common.Unmarshal([]byte(raw), &value); err != nil {
+	value, err := common.DecodeJsonValue(strings.NewReader(raw))
+	if err != nil {
 		return raw
 	}
-	return sanitizeObject(value)
+	return value
 }
 
 func StartRequestAuditCleanupTask() {

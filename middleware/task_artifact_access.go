@@ -121,6 +121,9 @@ func redactTaskArtifactAccessQuery() gin.HandlerFunc {
 			return
 		}
 
+		if c.Request.URL.RawQuery != "" {
+			service.PreserveRequestAuditInput(c)
+		}
 		rawAccess, present, invalid := popTaskArtifactAccessQuery(c.Request)
 		if present {
 			c.Set(taskArtifactAccessRawContextKey, rawAccess)
