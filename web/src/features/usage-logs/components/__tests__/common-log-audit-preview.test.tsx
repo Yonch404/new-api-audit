@@ -52,8 +52,8 @@ describe('common log audit preview', () => {
     vi.useRealTimers()
   })
 
-  test('shows the preview exactly as returned by the logs endpoint', () => {
-    const answerText = `  ${'回答内容'.repeat(55)}\n  last line  `
+  test('collapses blank lines within the two-line list preview', () => {
+    const answerText = `First paragraph\n\n  ${'回答内容'.repeat(55)}`
 
     renderPreview(
       <CommonLogAuditPreview
@@ -72,7 +72,7 @@ describe('common log audit preview', () => {
     expect(previewText).toHaveClass(
       'line-clamp-2',
       'break-all',
-      'whitespace-pre-wrap'
+      'whitespace-normal'
     )
   })
 

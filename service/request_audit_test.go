@@ -247,7 +247,7 @@ func TestSyncRequestAuditRelayInfoFallsBackToLinkedLogMapping(t *testing.T) {
 }
 
 func TestResponsesWSAuditPreservesAllJSONFieldsAndMarksBinaryFrames(t *testing.T) {
-	a := &ResponsesWSAudit{requestAuditState: ensureRequestAuditState(&requestAuditState{}), byteLimit: 4096, answerParts: make(map[[2]int]*wsAnswerPart)}
+	a := &ResponsesWSAudit{requestAuditState: ensureRequestAuditState(&requestAuditState{}), byteLimit: 4096, answer: model.NewResponsesAuditAnswer(4096, maxWSAuditFrames)}
 	text := strings.Repeat("identifier", 30)
 	for _, event := range []map[string]any{
 		{"type": "response.output_text.delta", "delta": text},

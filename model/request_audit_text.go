@@ -3,6 +3,7 @@ package model
 import (
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 )
 
@@ -210,11 +211,18 @@ func extractAuditTextFromEventStream(bodyText string, mode auditTextMode) string
 	bodyText = strings.ReplaceAll(bodyText, "\r\n", "\n")
 	bodyText = strings.ReplaceAll(bodyText, "\r", "\n")
 	var parts []string
+	// The captured SSE body already bounds the number and size of text parts.
+	answer := NewResponsesAuditAnswer(len(bodyText), len(bodyText))
 	for event := range strings.SplitSeq(bodyText, "\n\n") {
 		var data []string
+		var eventType string
 		for line := range strings.SplitSeq(event, "\n") {
-			if field, value, _ := strings.Cut(line, ":"); field == "data" {
+			field, value, _ := strings.Cut(line, ":")
+			switch field {
+			case "data":
 				data = append(data, strings.TrimPrefix(value, " "))
+			case "event":
+				eventType = strings.TrimSpace(value)
 			}
 		}
 		payload := strings.Join(data, "\n")
@@ -231,14 +239,63 @@ func extractAuditTextFromEventStream(bodyText string, mode auditTextMode) string
 			}
 			continue
 		}
+		if obj, ok := item.(map[string]any); ok {
+			if kind, _ := obj["type"].(string); kind != "" {
+				eventType = kind
+			}
+			if strings.HasPrefix(eventType, "response.") {
+				if response, ok := obj["response"].(map[string]any); ok {
+					item = responsesAuditOutput(response)
+					// Some compatible providers return just one flat final answer.
+					// Indexed snapshots are merged with deltas from the other parts.
+					output, _ := response["output"].([]any)
+					if text, ok := item.(string); ok && len(output) == 0 && (eventType == "response.completed" || eventType == "response.done") {
+						return text
+					}
+				}
+				if mode == auditTextModeSnapshot {
+					answer.ObserveEvent(eventType, ojson.Get(payload, "@this"))
+				}
+			}
+		}
 		if text := extractRepresentativeAuditText(item, mode); text != "" {
 			parts = append(parts, text)
 		}
+	}
+	if text, _ := answer.Text(); text != "" {
+		return text
 	}
 	if mode == auditTextModeFragment {
 		return joinAuditTextParts(parts, "", false)
 	}
 	return joinAuditTextParts(parts, "\n\n", true)
+}
+
+// Select the answer from a Responses document. Only actual output items and
+// errors are candidates for the fallback, never the reasoning configuration.
+func responsesAuditOutput(response map[string]any) any {
+	output, _ := response["output"].([]any)
+	var parts []string
+	for _, entry := range output {
+		message, _ := entry.(map[string]any)
+		if message["type"] != "message" {
+			continue
+		}
+		content, _ := message["content"].([]any)
+		for _, value := range content {
+			part, _ := value.(map[string]any)
+			if text, _ := part["text"].(string); part["type"] == "output_text" && text != "" {
+				parts = append(parts, text)
+			}
+		}
+	}
+	if len(parts) > 0 {
+		return strings.Join(parts, "\n\n")
+	}
+	if text, _ := response["output_text"].(string); text != "" {
+		return text
+	}
+	return map[string]any{"items": output, "error": response["error"]}
 }
 
 func extractRepresentativeAuditText(value any, mode auditTextMode) string {
@@ -264,6 +321,16 @@ func extractRepresentativeAuditText(value any, mode auditTextMode) string {
 }
 
 func extractAuditTextFromMap(item map[string]any, mode auditTextMode) string {
+	_, hasOutput := item["output"].([]any)
+	if item["object"] == "response" || hasOutput {
+		output := responsesAuditOutput(item)
+		if text, ok := output.(string); ok {
+			return text
+		}
+		if item["object"] == "response" || item["reasoning"] != nil {
+			return extractRepresentativeAuditText(output, mode)
+		}
+	}
 	processed := make(map[string]struct{})
 	if text := collectAuditTextFromKeys(item, auditTextContainerKeysForMode(mode), mode, processed); text != "" {
 		return text

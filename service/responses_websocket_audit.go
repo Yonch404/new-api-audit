@@ -5,7 +5,6 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptrace"
-	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -22,16 +21,9 @@ import (
 // terminal write. Readers of the shared connection never mutate it.
 type ResponsesWSAudit struct {
 	*requestAuditState
-	byteLimit       int
-	answerBytes     int
-	answerParts     map[[2]int]*wsAnswerPart
-	answerTruncated bool
-	firstWrite      bool
-}
-
-type wsAnswerPart struct {
-	strings.Builder
-	truncated bool
+	byteLimit  int
+	answer     *model.ResponsesAuditAnswer
+	firstWrite bool
 }
 
 type AuditFrameDirection int
@@ -87,7 +79,8 @@ func BeginResponsesWSAudit(c *gin.Context, requestID, connectionID, protocol, ev
 	if streamID != "" {
 		state.TracePayload["stream_id"] = streamID
 	}
-	audit := &ResponsesWSAudit{requestAuditState: state, byteLimit: max(0, getRequestAuditMaxTextBytes()), answerParts: make(map[[2]int]*wsAnswerPart)}
+	limit := max(0, getRequestAuditMaxTextBytes())
+	audit := &ResponsesWSAudit{requestAuditState: state, byteLimit: limit, answer: model.NewResponsesAuditAnswer(limit, maxWSAuditFrames)}
 	audit.SetReference("event_id", eventID)
 	return audit
 }
@@ -189,7 +182,8 @@ func (a *ResponsesWSAudit) Frame(direction AuditFrameDirection, kind int, data [
 	total, _ := payload["body_size"].(int64)
 	payload["body_size"] = total + int64(len(data))
 	if direction == AuditClientResponse && kind == websocket.TextMessage {
-		a.observeAnswer(data)
+		root := ojson.GetBytesNoCopy(data, "@this")
+		a.answer.ObserveEvent(root.Get("type").Str, root)
 	}
 	if count >= maxWSAuditFrames || total+int64(len(data)) > int64(a.byteLimit) {
 		payload["truncated"] = true
@@ -210,122 +204,13 @@ func (a *ResponsesWSAudit) Frame(direction AuditFrameDirection, kind int, data [
 	payload["frames"] = append(frames, frame)
 }
 
-// Answer text has its own bound. An oversized frame can still contribute
-// its visible text without retaining the rest of the frame or its backing array.
-func (a *ResponsesWSAudit) observeAnswer(data []byte) {
-	root := ojson.GetBytesNoCopy(data, "@this")
-	if !root.IsObject() {
-		return
-	}
-	eventType := root.Get("type").Str
-	switch eventType {
-	case "response.output_text.delta", "response.output_text.done":
-		key := [2]int{int(root.Get("output_index").Int()), int(root.Get("content_index").Int())}
-		if eventType == "response.output_text.delta" {
-			a.answerText(key, root.Get("delta"), false)
-		} else {
-			a.answerText(key, root.Get("text"), true)
-		}
-	case "response.content_part.done":
-		part := root.Get("part")
-		if part.Get("type").Str == "output_text" {
-			a.answerText([2]int{int(root.Get("output_index").Int()), int(root.Get("content_index").Int())}, part.Get("text"), true)
-		}
-	case "response.output_item.done":
-		a.answerItem(int(root.Get("output_index").Int()), root.Get("item"))
-	case "response.completed", "response.done", "response.incomplete", "response.failed", "response.cancelled", "response.canceled":
-		output := root.Get("response.output")
-		if output.IsArray() {
-			output.ForEach(func(i, item ojson.Result) bool { a.answerItem(int(i.Int()), item); return true })
-		}
-	}
-}
-
-func (a *ResponsesWSAudit) answerItem(index int, item ojson.Result) {
-	if item.Get("type").Str != "message" {
-		return
-	}
-	content := item.Get("content")
-	if content.IsArray() {
-		content.ForEach(func(i, part ojson.Result) bool {
-			if part.Get("type").Str == "output_text" {
-				a.answerText([2]int{index, int(i.Int())}, part.Get("text"), true)
-			}
-			return true
-		})
-	}
-}
-
-func (a *ResponsesWSAudit) answerText(key [2]int, text ojson.Result, snapshot bool) {
-	if text.Type != ojson.String {
-		return
-	}
-	part := a.answerParts[key]
-	if part == nil {
-		if text.Str == "" {
-			return
-		}
-		if len(a.answerParts) >= maxWSAuditFrames || a.answerBytes >= a.byteLimit {
-			a.answerTruncated = true
-			return
-		}
-		part = &wsAnswerPart{}
-		a.answerParts[key] = part
-	}
-	if snapshot {
-		a.answerBytes -= part.Len()
-		part.Reset()
-		part.truncated = false
-	} else if part.truncated {
-		return
-	}
-	value := text.Str
-	if limit := a.byteLimit - a.answerBytes; len(value) > limit {
-		for limit > 0 && !utf8.RuneStart(value[limit]) {
-			limit--
-		}
-		value = value[:limit]
-		part.truncated = true
-	}
-	part.WriteString(value)
-	a.answerBytes += len(value)
-}
-
 func (a *ResponsesWSAudit) Finish(outcome string, status int, delivered bool, closeCode int) error {
 	if a == nil {
 		return nil
 	}
-	var positions [][2]int
-	for pos, part := range a.answerParts {
-		if part.truncated {
-			a.answerTruncated = true
-		}
-		if part.Len() > 0 {
-			positions = append(positions, pos)
-		}
-	}
-	sort.Slice(positions, func(i, j int) bool {
-		if positions[i][0] != positions[j][0] {
-			return positions[i][0] < positions[j][0]
-		}
-		return positions[i][1] < positions[j][1]
-	})
-	parts := make([]string, 0, len(positions))
-	for _, pos := range positions {
-		part := a.answerParts[pos]
-		parts = append(parts, part.String())
-	}
-	answer := strings.Join(parts, "\n\n")
-	if len(answer) > a.byteLimit {
-		end := a.byteLimit
-		for end > 0 && !utf8.RuneStart(answer[end]) {
-			end--
-		}
-		answer = answer[:end]
-		a.answerTruncated = true
-	}
+	answer, truncated := a.answer.Text()
 	a.ResponsePayload["aggregated_text"] = answer
-	a.TracePayload["answer_truncated"] = a.answerTruncated
+	a.TracePayload["answer_truncated"] = truncated
 	a.TracePayload["outcome"] = outcome
 	a.TracePayload["terminal_delivered"] = delivered
 	if closeCode != 0 {

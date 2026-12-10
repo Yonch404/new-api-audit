@@ -150,6 +150,7 @@ func TestGetAggregatedTextsUsesStoredPreviewAndFallsBackForLegacyRows(t *testing
 
 	storedPreview := "new record preview"
 	emptyPreview := ""
+	stalePreview := "detailed"
 	audits := []RequestAudit{
 		{
 			RequestID:             "req-preview",
@@ -168,15 +169,25 @@ func TestGetAggregatedTextsUsesStoredPreviewAndFallsBackForLegacyRows(t *testing
 				"body_json":{"choices":[{"message":{"content":"legacy full answer"}}]}
 			}`),
 		},
+		{
+			RequestID:             "req-responses",
+			AggregatedTextPreview: &stalePreview,
+			ResponsePayload: RequestAuditPayload(`{
+				"_aggregated_text_preview":"detailed",
+				"body_kind":"event_stream",
+				"body_text":"data: {\"type\":\"response.created\",\"response\":{\"reasoning\":{\"summary\":\"detailed\"}}}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Recovered answer\"}\n\n"
+			}`),
+		},
 	}
 	require.NoError(t, db.Create(&audits).Error)
 
-	previews, err := GetAggregatedTextsByRequestIDs([]string{"req-preview", "req-empty", "req-legacy"})
+	previews, err := GetAggregatedTextsByRequestIDs([]string{"req-preview", "req-empty", "req-legacy", "req-responses"})
 
 	require.NoError(t, err)
 	assert.Equal(t, "new record preview", previews["req-preview"])
 	assert.Equal(t, "", previews["req-empty"])
 	assert.Equal(t, "legacy full answer", previews["req-legacy"])
+	assert.Equal(t, "Recovered answer", previews["req-responses"])
 }
 
 func TestRequestAuditOverviewAndPayloadLoaderReadOnlySelectedLargeFields(t *testing.T) {

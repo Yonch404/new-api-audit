@@ -133,7 +133,7 @@ export function CommonLogAuditPreview(props: {
           />
         }
       >
-        <span className='text-muted-foreground hover:text-foreground line-clamp-2 break-all whitespace-pre-wrap transition-colors'>
+        <span className='text-muted-foreground hover:text-foreground line-clamp-2 break-all whitespace-normal transition-colors'>
           {displayText}
         </span>
       </HoverCardTrigger>

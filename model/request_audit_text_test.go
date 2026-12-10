@@ -5,8 +5,40 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestResponsesAuditExtractsAnswerAcrossEvents(t *testing.T) {
+	const created = `data: {"type":"response.created","response":{"reasoning":{"summary":"detailed"},"output":[]}}`
+	const reasoning = `data: {"type":"response.reasoning_summary_text.done","text":"Thinking"}`
+	const first = `event: response.output_text.delta
+data: {"delta":" 正","output_index":1}`
+	const second = `data: {"type":"response.output_text.delta","delta":"文\n","output_index":1}`
+	const done = `data: {"type":"response.output_text.done","text":" 正文！\n","output_index":1}`
+	const other = `data: {"type":"response.output_text.delta","delta":"另一段","output_index":2}`
+	const document = `{"object":"response","reasoning":{"summary":"detailed"},"output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"Thinking"}]},{"type":"message","content":[{"type":"output_text","text":" 正文！\n"}]}]}`
+	for _, tc := range []struct {
+		name   string
+		events []string
+		want   string
+	}{
+		{"configuration only", []string{created}, ""},
+		{"reasoning only", []string{created, reasoning}, "Thinking"},
+		{"answer deltas after reasoning", []string{created, reasoning, first, second}, " 正文\n"},
+		{"empty terminal text preserves delivered deltas", []string{created, first, second, `data: {"type":"response.output_text.done","output_index":1,"text":""}`}, " 正文\n"},
+		{"snapshot replaces only its own deltas", []string{created, other, first, second, done}, " 正文！\n\n\n另一段"},
+		{"completed response with reasoning and message", []string{created, first, done, `data: {"type":"response.completed","response":` + document + `}`}, " 正文！\n"},
+		{"terminal snapshot retains another part delivered only as deltas", []string{first, other, `data: {"type":"response.completed","response":` + document + `}`}, " 正文！\n\n\n另一段"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := map[string]any{"body_kind": "event_stream", "body_text": strings.Join(tc.events, "\n\n")}
+			assert.Equal(t, tc.want, ExtractAggregatedTextFromAuditPayload(payload))
+		})
+	}
+	payload := map[string]any{"body_kind": "json", "body_text": document}
+	assert.Equal(t, " 正文！\n", ExtractAggregatedTextFromAuditPayload(payload))
+}
 
 func TestExtractAggregatedTextFromResponsePayload_PrefersCompletedEventContent(t *testing.T) {
 	bodyText := strings.Join([]string{
@@ -194,7 +226,13 @@ func TestExtractRequestAuditAggregatedTextPreview_PrefersStoredPreview(t *testin
 	})
 	require.NoError(t, err)
 
-	preview := extractRequestAuditAggregatedTextPreview(string(rawPayload))
+	preview := extractRequestAuditAggregatedTextPreview(string(rawPayload), "")
 
 	require.Equal(t, "stored answer preview", preview)
+}
+
+func TestLegacyPreviewSurvivesTruncatedResponseWithoutRecoverableText(t *testing.T) {
+	const preview = "detailed\n\nPreviously captured answer"
+	const raw = `{"body_kind":"event_stream","body_truncated":true,"body_text":"data: {\"type\":\"response.output_text.delta\",\"delta\":"}`
+	assert.Equal(t, preview, extractRequestAuditAggregatedTextPreview(raw, preview))
 }

@@ -294,7 +294,7 @@ func SetRequestAuditAggregatedTextPreviewFromStoredPayload(audit *RequestAudit) 
 	if audit == nil || audit.AggregatedTextPreview != nil {
 		return
 	}
-	preview := extractRequestAuditAggregatedTextPreview(string(audit.ResponsePayload))
+	preview := extractRequestAuditAggregatedTextPreview(string(audit.ResponsePayload), "")
 	audit.AggregatedTextPreview = &preview
 }
 
@@ -309,17 +309,38 @@ func buildRequestAuditAggregatedTextPreview(text string) string {
 	return text
 }
 
-func extractRequestAuditAggregatedTextPreview(raw string) string {
-	if strings.TrimSpace(raw) == "" {
-		return ""
-	}
-	storedPreview := gjson.Get(raw, RequestAuditAggregatedTextPreviewKey)
-	if storedPreview.Type == gjson.String {
-		if preview := buildRequestAuditAggregatedTextPreview(storedPreview.String()); preview != "" {
-			return preview
+func extractRequestAuditAggregatedTextPreview(raw, cached string) string {
+	if cached == "" {
+		stored := gjson.Get(raw, RequestAuditAggregatedTextPreviewKey)
+		if stored.Type == gjson.String {
+			cached = buildRequestAuditAggregatedTextPreview(stored.Str)
 		}
 	}
-	return buildRequestAuditAggregatedTextPreview(ExtractAggregatedTextFromResponsePayload(raw))
+	if cached != "" {
+		if !hasLegacyReasoningSummaryPrefix(cached) {
+			return cached
+		}
+		switch gjson.Get(raw, "body_kind").Str {
+		case "event_stream", "json":
+			if !gjson.Get(raw, "body_text").Exists() && !gjson.Get(raw, "body_json").Exists() {
+				return cached
+			}
+		default:
+			return cached
+		}
+	}
+	preview := buildRequestAuditAggregatedTextPreview(ExtractAggregatedTextFromResponsePayload(raw))
+	if preview == "" && cached != "" && gjson.Get(raw, "body_truncated").Bool() {
+		return cached
+	}
+	return preview
+}
+
+// Older Responses previews could begin with the requested reasoning summary
+// verbosity, followed by a blank line or nothing when only deltas were saved.
+func hasLegacyReasoningSummaryPrefix(preview string) bool {
+	first, _, _ := strings.Cut(preview, "\n\n")
+	return first == "detailed" || first == "concise" || first == "auto"
 }
 
 func GetAggregatedTextsByRequestIDs(requestIDs []string) (map[string]string, error) {
@@ -363,6 +384,9 @@ func GetAggregatedTextsByRequestIDs(requestIDs []string) (map[string]string, err
 			continue
 		}
 		result[audit.RequestID] = *audit.AggregatedTextPreview
+		if hasLegacyReasoningSummaryPrefix(*audit.AggregatedTextPreview) {
+			legacyRequestIDs = append(legacyRequestIDs, audit.RequestID)
+		}
 	}
 	if len(legacyRequestIDs) == 0 {
 		return result, nil
@@ -379,7 +403,7 @@ func GetAggregatedTextsByRequestIDs(requestIDs []string) (map[string]string, err
 		return nil, err
 	}
 	for _, audit := range legacyAudits {
-		result[audit.RequestID] = extractRequestAuditAggregatedTextPreview(string(audit.ResponsePayload))
+		result[audit.RequestID] = extractRequestAuditAggregatedTextPreview(string(audit.ResponsePayload), result[audit.RequestID])
 	}
 	return result, nil
 }
