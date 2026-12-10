@@ -359,7 +359,7 @@ func SetApiRouter(router *gin.Engine) {
 		}
 
 		requestAuditRoute := apiRouter.Group("/request-audit")
-		requestAuditRoute.Use(middleware.AdminAuth())
+		requestAuditRoute.Use(middleware.DisableCache(), middleware.AdminAuth())
 		requestAuditRoute.GET("/task/:task_id", controller.GetRequestAuditByTaskID)
 		requestAuditRoute.GET("/mj/:mj_id", controller.GetRequestAuditByMJID)
 		requestAuditRoute.GET("/:request_id", controller.GetRequestAuditByRequestID)

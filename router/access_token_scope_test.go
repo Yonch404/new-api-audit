@@ -181,6 +181,75 @@ func TestDashboardPerfMetricsRequiresAdminReadAccess(t *testing.T) {
 	}
 }
 
+func TestRequestAuditBodiesAndLogPreviewsRequireAdminSession(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.UserSession{}, &model.UserAccessToken{}, &model.AuditLog{}, &model.Option{}, &model.RequestAudit{}, &model.Log{}))
+	require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(common.GetTimestamp()))
+	const legacy = "audit-test-legacy"
+	admin := model.User{Username: "admin", AffCode: "admin", Role: common.RoleAdminUser, Status: common.UserStatusEnabled}
+	admin.SetAccessToken(legacy)
+	member := model.User{Username: "member", AffCode: "member", Role: common.RoleCommonUser, Status: common.UserStatusEnabled}
+	require.NoError(t, model.DB.Create(&admin).Error)
+	require.NoError(t, model.DB.Create(&member).Error)
+	adminSession, err := service.CreateLoginSession(admin.Id, "password", "127.0.0.1", "audit-test")
+	require.NoError(t, err)
+	memberSession, err := service.CreateLoginSession(member.Id, "password", "127.0.0.1", "audit-test")
+	require.NoError(t, err)
+	suffix, err := common.GenerateRandomCharsKey(43)
+	require.NoError(t, err)
+	pat := model.AccessTokenPrefix + suffix
+	token := model.UserAccessToken{Name: "audit-test", TokenHash: model.AccessTokenFingerprint(pat), TokenHint: model.AccessTokenHint(pat)}
+	require.NoError(t, token.SetScopes([]string{"log:read", service.AccessTokenScopeOf(authz.AuditRead)}))
+	require.NoError(t, model.CreateUserAccessToken(admin.Id, &token, service.AccessTokenMaxPerUser))
+
+	preview := "private answer preview"
+	audit := model.RequestAudit{
+		RequestID: "req-123", TaskID: "task-123", MjID: "mj-123", AggregatedTextPreview: &preview,
+		RequestPayload: `{"body_text":"private request body"}`,
+	}
+	require.NoError(t, model.UpsertRequestAudit(&audit))
+	require.NoError(t, model.LOG_DB.Create(&model.Log{RequestId: audit.RequestID, Type: model.LogTypeConsume}).Error)
+	engine := gin.New()
+	SetApiRouter(engine)
+	for _, path := range []string{"/api/request-audit/req-123", "/api/request-audit/task/task-123", "/api/request-audit/mj/mj-123", "/api/log/"} {
+		for _, tc := range []struct{ name, credential string }{
+			{"admin session", adminSession.AccessToken}, {"ordinary session", memberSession.AccessToken},
+			{"scoped admin token", pat}, {"legacy admin token", legacy},
+		} {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodGet, path, nil)
+				req.Header.Set("Authorization", "Bearer "+tc.credential)
+				recorder := httptest.NewRecorder()
+				engine.ServeHTTP(recorder, req)
+				body := recorder.Body.String()
+				if path == "/api/log/" && tc.credential != memberSession.AccessToken {
+					require.Equal(t, http.StatusOK, recorder.Code, body)
+					assert.Contains(t, body, audit.RequestID)
+					if tc.credential == adminSession.AccessToken {
+						assert.Contains(t, body, preview)
+					} else {
+						assert.NotContains(t, body, preview)
+					}
+					return
+				}
+				if path != "/api/log/" {
+					assert.Contains(t, recorder.Header().Get("Cache-Control"), "no-store")
+				}
+				if tc.credential == adminSession.AccessToken {
+					require.Equal(t, http.StatusOK, recorder.Code, body)
+					assert.Contains(t, body, "private request body")
+					return
+				}
+				assert.Equal(t, http.StatusForbidden, recorder.Code, body)
+				assert.NotContains(t, body, "private request body")
+				if tc.credential == pat || tc.credential == legacy {
+					assert.Contains(t, body, "AUTH_SESSION_REQUIRED")
+				}
+			})
+		}
+	}
+}
+
 func TestAccessTokenCatalogCoversEveryPermission(t *testing.T) {
 	catalog := service.AccessTokenCatalog(1, common.RoleRootUser)
 	scopes := map[string]bool{}

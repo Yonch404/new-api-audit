@@ -521,6 +521,9 @@ type LogFilter struct {
 	Group             string
 	RequestId         string
 	UpstreamRequestId string
+
+	// Access-token grants for usage logs exclude request audit content.
+	ExcludeAuditPreview bool
 }
 
 func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
@@ -619,7 +622,9 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 		}
 	}
 
-	hydrateLogsAggregatedText(logs)
+	if !filter.ExcludeAuditPreview {
+		hydrateLogsAggregatedText(logs)
+	}
 
 	return logs, total, err
 }
