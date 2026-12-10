@@ -27,6 +27,7 @@ import { Combobox } from '@/components/ui/combobox'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
+import { Switch } from '@/components/ui/switch'
 import { getUserModels } from '@/lib/api'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
@@ -72,7 +73,8 @@ function buildCCSwitchURL(
   app: AppType,
   name: string,
   models: Record<string, string>,
-  apiKey: string
+  apiKey: string,
+  enableCodexWebSocket: boolean
 ): string {
   const serverAddress = getServerAddress()
   const endpoint =
@@ -94,7 +96,7 @@ model_reasoning_effort = "high"
 
 [model_providers.custom]
 wire_api = "responses"
-supports_websockets = true`
+supports_websockets = ${enableCodexWebSocket}`
     params.set('configFormat', 'toml')
     params.set('config', btoa(config))
   }
@@ -114,6 +116,7 @@ export function CCSwitchDialog(props: Props) {
   const [app, setApp] = useState<AppType>('claude')
   const [name, setName] = useState<string>(APP_CONFIGS.claude.defaultName)
   const [models, setModels] = useState<Record<string, string>>({})
+  const [enableCodexWebSocket, setEnableCodexWebSocket] = useState(true)
 
   const { data: modelsData } = useQuery({
     queryKey: ['user-models-ccswitch'],
@@ -131,9 +134,8 @@ export function CCSwitchDialog(props: Props) {
     if (props.open) {
       // eslint-disable-next-line react-hooks/set-state-in-effect
       setModels({})
-
+      setEnableCodexWebSocket(true)
       setApp('claude')
-
       setName(APP_CONFIGS.claude.defaultName)
     }
   }, [props.open])
@@ -155,7 +157,7 @@ export function CCSwitchDialog(props: Props) {
     const key = props.tokenKey.startsWith('sk-')
       ? props.tokenKey
       : `sk-${props.tokenKey}`
-    const url = buildCCSwitchURL(app, name, models, key)
+    const url = buildCCSwitchURL(app, name, models, key, enableCodexWebSocket)
     window.open(url, '_blank')
     props.onOpenChange(false)
   }
@@ -229,6 +231,18 @@ export function CCSwitchDialog(props: Props) {
             />
           </div>
         ))}
+        {app === 'codex' && (
+          <div className='flex items-center justify-between gap-4'>
+            <Label htmlFor='cc-switch-websocket'>
+              {t('Enable Responses WebSocket')}
+            </Label>
+            <Switch
+              id='cc-switch-websocket'
+              checked={enableCodexWebSocket}
+              onCheckedChange={setEnableCodexWebSocket}
+            />
+          </div>
+        )}
       </div>
     </Dialog>
   )

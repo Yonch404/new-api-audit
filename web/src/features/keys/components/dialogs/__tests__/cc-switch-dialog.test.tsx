@@ -85,12 +85,37 @@ describe('CC Switch model selection', () => {
     }
   })
 
+  it('exports an explicit false when the Codex WebSocket switch is turned off', async () => {
+    const open = vi.spyOn(window, 'open').mockReturnValue(null)
+    renderDialog()
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('radio', { name: 'Codex' }))
+    const toggle = screen.getByRole('switch', {
+      name: 'Enable Responses WebSocket',
+    })
+    expect(toggle).toBeChecked()
+    await user.click(toggle)
+    expect(toggle).not.toBeChecked()
+    await user.click(screen.getByRole('combobox', { name: 'Primary Model' }))
+    await user.click(screen.getByRole('option', { name: 'gpt-5.4' }))
+    await user.click(screen.getByRole('button', { name: 'Open CC Switch' }))
+
+    const { searchParams } = new URL(String(open.mock.calls[0][0]))
+    expect(atob(searchParams.get('config') ?? '')).toContain(
+      'supports_websockets = false'
+    )
+    expect(searchParams.get('enabled')).toBe('true')
+  })
+
   it.each(['Claude', 'Codex', 'Gemini'])(
     'opens %s models outside the clipping dialog and keeps the dialog open after selection',
     async (app) => {
       renderDialog()
       const user = userEvent.setup()
       await user.click(screen.getByRole('radio', { name: app }))
+      if (app !== 'Codex') {
+        expect(screen.queryByRole('switch')).not.toBeInTheDocument()
+      }
       const input = screen.getByRole('combobox', { name: 'Primary Model' })
 
       await user.click(input)
