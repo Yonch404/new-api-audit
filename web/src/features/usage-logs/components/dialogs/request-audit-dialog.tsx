@@ -201,6 +201,10 @@ function getSocketOutcomeLabel(outcome: unknown, t: TFunction) {
       return t('Delivery failed')
     case 'client_disconnected':
       return t('Client disconnected')
+    case 'upstream_handshake_failed':
+      return t('Upstream handshake failed')
+    case 'upstream_write_failed':
+      return t('Failed to send to upstream')
     case 'upstream_disconnected':
       return t('Upstream disconnected')
     case 'timeout':
