@@ -1297,7 +1297,7 @@ func respondPluginProtocolError(c *gin.Context, status int, code, message string
 	service.CaptureRequestAuditError(c, errors.New(message))
 	c.JSON(status, gin.H{
 		"error": gin.H{
-			"message": message,
+			"message": common.PublicErrorText(message),
 			"type":    "new_api_error",
 			"code":    code,
 		},
