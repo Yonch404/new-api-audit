@@ -77,7 +77,8 @@ describe('common log audit preview', () => {
 
   test('keeps the question and tool answer on separate single lines and loads both on hover', async () => {
     vi.useFakeTimers()
-    const question = 'First line\nSecond line'
+    const question = `First line\n${'提问'.repeat(110)}`
+    const answer = `[exec] ${'x'.repeat(220)}...`
     getRequestAuditPayloadByRequestId.mockResolvedValueOnce({
       success: true,
       data: {
@@ -88,7 +89,7 @@ describe('common log audit preview', () => {
     const view = renderPreview(
       <CommonLogAuditPreview
         questionText={question}
-        answerText='[exec]...'
+        answerText={answer}
         requestId='req-tools'
         auditLabel='Audit'
         unavailableLabel='Unavailable'
@@ -96,9 +97,14 @@ describe('common log audit preview', () => {
       />
     )
     const preview = screen.getByRole('button', { name: 'Audit' })
-    expect(screen.getByText('First line Second line')).toHaveClass('truncate')
-    expect(screen.getByText('[exec]...')).toHaveClass('truncate')
-    expect(preview.textContent).toBe(`${question}[exec]...`)
+    for (const line of [question.replace('\n', ' '), answer]) {
+      expect(screen.getByText(line)).toHaveClass(
+        'line-clamp-1',
+        'break-all',
+        'whitespace-normal'
+      )
+    }
+    expect(preview.textContent).toBe(`${question}${answer}`)
     expect(getRequestAuditPayloadByRequestId).not.toHaveBeenCalled()
     fireEvent.pointerEnter(preview, { pointerType: 'mouse' })
     fireEvent.mouseEnter(preview)
@@ -124,7 +130,7 @@ describe('common log audit preview', () => {
         auditRecord={{
           request_id: 'req-tools',
           question_text: question,
-          aggregated_text: '[exec]...',
+          aggregated_text: answer,
         }}
       />
     )

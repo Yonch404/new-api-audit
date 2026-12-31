@@ -141,10 +141,11 @@ export function CommonLogAuditPreview(props: {
       >
         {questionPreview ? (
           <>
-            <span className='text-foreground block truncate'>
+            {/* Allow wrapping during table sizing, then clamp each preview to one line. */}
+            <span className='text-foreground line-clamp-1 break-all whitespace-normal'>
               {questionPreview}
             </span>
-            <span className='text-muted-foreground block truncate'>
+            <span className='text-muted-foreground line-clamp-1 break-all whitespace-normal'>
               {displayText}
             </span>
           </>
