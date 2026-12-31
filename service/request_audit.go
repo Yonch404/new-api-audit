@@ -561,6 +561,7 @@ func FinishRequestAudit(c *gin.Context) error {
 func (state *requestAuditState) persist() error {
 	attachLinkedLogs(state)
 	syncRequestAuditRelayInfo(state)
+	model.SetRequestAuditQuestionPreview(state.Audit, state.RequestPayload)
 	model.SetRequestAuditAggregatedTextPreview(state.Audit, state.ResponsePayload)
 	state.TracePayload["upstream_request"] = state.UpstreamRequestPayload
 	state.TracePayload["upstream_response"] = state.UpstreamResponsePayload
@@ -929,6 +930,29 @@ func safeParseJSON(raw string) any {
 		return raw
 	}
 	return value
+}
+
+func StartRequestAuditQuestionBackfill() {
+	if !common.IsMasterNode {
+		return
+	}
+	gopool.Go(func() {
+		ctx := context.Background()
+		var beforeID int64
+		for {
+			next, err := model.BackfillRequestAuditQuestions(ctx, beforeID, 32)
+			if err != nil {
+				logger.LogWarn(ctx, common.LogText("request audit question backfill failed: %v", err))
+				time.Sleep(time.Minute)
+				continue
+			}
+			if next == 0 {
+				return
+			}
+			beforeID = next
+			time.Sleep(250 * time.Millisecond)
+		}
+	})
 }
 
 func StartRequestAuditCleanupTask() {

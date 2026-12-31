@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 
@@ -29,7 +30,7 @@ const (
 		"ELSE 4 END, id DESC"
 )
 
-const requestAuditAggregatedTextPreviewRuneLimit = 240
+const requestAuditTextPreviewRuneLimit = 240
 
 type RequestAudit struct {
 	ID                    int64               `json:"id" gorm:"primaryKey;autoIncrement"`
@@ -63,6 +64,7 @@ type RequestAudit struct {
 	LatencyMs             int64               `json:"latency_ms"`
 	FirstResponseMs       int64               `json:"first_response_ms"`
 	RetryCount            int                 `json:"retry_count"`
+	QuestionTextPreview   *string             `json:"question_text_preview,omitempty" gorm:"type:varchar(1024)"`
 	AggregatedTextPreview *string             `json:"aggregated_text_preview,omitempty" gorm:"type:varchar(1024)"`
 	RequestPayload        RequestAuditPayload `json:"request_payload"`
 	ResponsePayload       RequestAuditPayload `json:"response_payload"`
@@ -203,6 +205,65 @@ func LoadRequestAuditPayloads(audit *RequestAudit, fields RequestAuditPayloadFie
 	return nil
 }
 
+// BackfillRequestAuditQuestions processes pending rows newest first.
+// A zero cursor starts the scan or indicates completion.
+func BackfillRequestAuditQuestions(ctx context.Context, beforeID int64, limit int) (int64, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
+	db := requestAuditDB().WithContext(ctx)
+	query := db.Model(&RequestAudit{}).Select("id, route_path, request_payload").
+		Where("question_text_preview IS NULL").Order("id DESC").Limit(limit)
+	if beforeID != 0 {
+		query = query.Where("id < ?", beforeID)
+	}
+	rows, err := query.Rows()
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	type update struct {
+		id      int64
+		preview string
+	}
+	var updates []update
+	for rows.Next() {
+		var audit RequestAudit
+		var path, raw sql.NullString
+		if err := rows.Scan(&audit.ID, &path, &raw); err != nil {
+			return 0, err
+		}
+		audit.RoutePath = path.String
+		// A corrupt legacy capture has no readable question. Do not block the
+		// rest of the table or retry that same row on every startup.
+		var preview string
+		if audit.RequestPayload.Scan(raw.String) == nil {
+			preview = auditQuestionPreview(audit.QuestionText())
+		}
+		updates = append(updates, update{audit.ID, strings.Clone(preview)})
+	}
+	if err := rows.Err(); err != nil || len(updates) == 0 {
+		return 0, err
+	}
+	// Release the reader before starting a write transaction (SQLite).
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+	err = db.Transaction(func(tx *gorm.DB) error {
+		for _, u := range updates {
+			if err := tx.Model(&RequestAudit{}).Where("id = ? AND question_text_preview IS NULL", u.id).
+				UpdateColumn("question_text_preview", u.preview).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil || len(updates) < limit {
+		return 0, err
+	}
+	return updates[len(updates)-1].id, nil
+}
+
 func CountOldRequestAudits(ctx context.Context, targetTimestamp int64) (int64, error) {
 	var total int64
 	if err := requestAuditDB().WithContext(ctx).
@@ -288,7 +349,7 @@ func AttachRequestAuditAggregatedTextPreview(payload map[string]any) {
 	if payload["body_kind"] == "websocket" && payload["aggregated_text"] == "" {
 		return
 	}
-	preview := buildRequestAuditAggregatedTextPreview(ExtractAggregatedTextFromAuditPayload(payload))
+	preview := buildRequestAuditTextPreview(ExtractAggregatedTextFromAuditPayload(payload))
 	if preview == "" {
 		return
 	}
@@ -312,10 +373,10 @@ func SetRequestAuditAggregatedTextPreviewFromStoredPayload(audit *RequestAudit) 
 	audit.AggregatedTextPreview = &preview
 }
 
-func buildRequestAuditAggregatedTextPreview(text string) string {
+func buildRequestAuditTextPreview(text string) string {
 	runeCount := 0
 	for byteIndex := range text {
-		if runeCount == requestAuditAggregatedTextPreviewRuneLimit {
+		if runeCount == requestAuditTextPreviewRuneLimit {
 			return text[:byteIndex] + "..."
 		}
 		runeCount++
@@ -327,7 +388,7 @@ func extractRequestAuditAggregatedTextPreview(raw, cached string) string {
 	if cached == "" {
 		stored := gjson.Get(raw, RequestAuditAggregatedTextPreviewKey)
 		if stored.Type == gjson.String {
-			cached = buildRequestAuditAggregatedTextPreview(stored.Str)
+			cached = buildRequestAuditTextPreview(stored.Str)
 		}
 	}
 	if cached != "" {
@@ -343,7 +404,7 @@ func extractRequestAuditAggregatedTextPreview(raw, cached string) string {
 			return cached
 		}
 	}
-	preview := buildRequestAuditAggregatedTextPreview(ExtractAggregatedTextFromResponsePayload(raw))
+	preview := buildRequestAuditTextPreview(ExtractAggregatedTextFromResponsePayload(raw))
 	if preview == "" && cached != "" && gjson.Get(raw, "body_truncated").Bool() {
 		return cached
 	}
@@ -357,8 +418,13 @@ func hasLegacyReasoningSummaryPrefix(preview string) bool {
 	return first == "detailed" || first == "concise" || first == "auto"
 }
 
-func GetAggregatedTextsByRequestIDs(requestIDs []string) (map[string]string, error) {
-	result := make(map[string]string)
+type RequestAuditPreview struct {
+	Question string
+	Answer   string
+}
+
+func GetRequestAuditPreviewsByRequestIDs(requestIDs []string) (map[string]RequestAuditPreview, error) {
+	result := make(map[string]RequestAuditPreview)
 	if len(requestIDs) == 0 {
 		return result, nil
 	}
@@ -383,10 +449,11 @@ func GetAggregatedTextsByRequestIDs(requestIDs []string) (map[string]string, err
 	var audits []struct {
 		RequestID             string  `gorm:"column:request_id"`
 		RouteGroup            string  `gorm:"column:route_group"`
+		QuestionTextPreview   string  `gorm:"column:question_text_preview"`
 		AggregatedTextPreview *string `gorm:"column:aggregated_text_preview"`
 	}
 	if err := requestAuditDB().Model(&RequestAudit{}).
-		Select("request_id, route_group, aggregated_text_preview").
+		Select("request_id, route_group, question_text_preview, aggregated_text_preview").
 		Where("request_id IN ?", uniqueIDs).
 		Find(&audits).Error; err != nil {
 		return nil, err
@@ -394,13 +461,13 @@ func GetAggregatedTextsByRequestIDs(requestIDs []string) (map[string]string, err
 
 	legacyRequestIDs := make([]string, 0)
 	for _, audit := range audits {
-		if audit.AggregatedTextPreview == nil {
-			legacyRequestIDs = append(legacyRequestIDs, audit.RequestID)
-			continue
+		preview := RequestAuditPreview{Question: audit.QuestionTextPreview}
+		if audit.AggregatedTextPreview != nil {
+			preview.Answer = *audit.AggregatedTextPreview
 		}
-		result[audit.RequestID] = *audit.AggregatedTextPreview
-		if hasLegacyReasoningSummaryPrefix(*audit.AggregatedTextPreview) ||
-			(audit.RouteGroup == "responses_websocket" && *audit.AggregatedTextPreview == "") {
+		result[audit.RequestID] = preview
+		if audit.AggregatedTextPreview == nil || hasLegacyReasoningSummaryPrefix(preview.Answer) ||
+			(audit.RouteGroup == "responses_websocket" && preview.Answer == "") {
 			legacyRequestIDs = append(legacyRequestIDs, audit.RequestID)
 		}
 	}
@@ -420,11 +487,19 @@ func GetAggregatedTextsByRequestIDs(requestIDs []string) (map[string]string, err
 	defer rows.Close()
 	for rows.Next() {
 		var id string
-		var payload RequestAuditPayload
-		if err := rows.Scan(&id, &payload); err != nil {
+		var raw sql.NullString
+		if err := rows.Scan(&id, &raw); err != nil {
 			return nil, err
 		}
-		result[id] = strings.Clone(extractRequestAuditAggregatedTextPreview(string(payload), result[id]))
+		// A damaged capture must not discard the stored question or the
+		// other previews on this page. Database read errors still propagate.
+		var payload RequestAuditPayload
+		if payload.Scan(raw.String) != nil {
+			continue
+		}
+		preview := result[id]
+		preview.Answer = strings.Clone(extractRequestAuditAggregatedTextPreview(string(payload), preview.Answer))
+		result[id] = preview
 	}
 	return result, rows.Err()
 }

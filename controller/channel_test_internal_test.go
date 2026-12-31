@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -434,7 +435,11 @@ func TestBeginChannelTestRequestAuditLinksGeneratedConsumeLog(t *testing.T) {
 	ctx.Request.Header.Set("Content-Type", "application/json")
 	ctx.Set("id", 1)
 	ctx.Set("username", "channel-test-user")
-	request := &dto.GeneralOpenAIRequest{Model: "client-test-model"}
+	question := strings.Repeat("问", 241)
+	request := &dto.GeneralOpenAIRequest{
+		Model:    "client-test-model",
+		Messages: []dto.Message{{Role: "user", Content: question}},
+	}
 
 	finishAudit, err := beginChannelTestRequestAudit(ctx, request)
 	require.NoError(t, err)
@@ -467,6 +472,11 @@ func TestBeginChannelTestRequestAuditLinksGeneratedConsumeLog(t *testing.T) {
 	require.Len(t, logs, 1)
 	require.True(t, logs[0].HasRequestAudit)
 	require.Equal(t, "channel test answer", logs[0].AggregatedText)
+	require.Equal(t, strings.Repeat("问", 240)+"...", logs[0].QuestionText)
+	overview, err := model.GetRequestAuditOverviewByRequestID(logRecord.RequestId)
+	require.NoError(t, err)
+	require.NoError(t, loadRequestAuditPayloadSelection(overview, requestAuditPayloadConversation))
+	require.Equal(t, question, overview.QuestionText())
 }
 
 func TestSelectChannelsForAutomaticTestPassiveRecoveryOnlyUsesAutoDisabled(t *testing.T) {

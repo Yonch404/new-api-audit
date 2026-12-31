@@ -59,6 +59,7 @@ func TestGetRequestAuditPayloadSelectionKeepsLegacyAndSectionQueriesCompatible(t
 		{name: "legacy default loads all", expected: requestAuditPayloadAll, fields: model.RequestAuditAllPayloads, expectedOK: true},
 		{name: "overview omits payloads", query: "include_payloads=false", expected: requestAuditPayloadNone, expectedOK: true},
 		{name: "answer selects response", query: "payload=answer", expected: requestAuditPayloadAnswer, fields: model.RequestAuditResponsePayload, expectedOK: true},
+		{name: "conversation selects both client payloads", query: "payload=conversation", expected: requestAuditPayloadConversation, fields: model.RequestAuditRequestPayload | model.RequestAuditResponsePayload, expectedOK: true},
 		{name: "trace selects trace", query: "payload=trace", expected: requestAuditPayloadTrace, fields: model.RequestAuditTracePayload, expectedOK: true},
 		{name: "invalid section is rejected", query: "payload=unknown", expected: requestAuditPayloadNone, expectedOK: false},
 	}
@@ -105,8 +106,11 @@ func TestBuildRequestAuditResponseLoadsOnlySelectedPayloadSection(t *testing.T) 
 
 func TestBuildRequestAuditResponseAnswerReturnsFullTextWithoutWirePayload(t *testing.T) {
 	preview := "answer preview"
+	question := "question preview"
 	audit := &model.RequestAudit{
 		AggregatedTextPreview: &preview,
+		QuestionTextPreview:   &question,
+		RequestPayload:        `{"body_json":{"input":"complete question","instructions":"not a question"}}`,
 		ResponsePayload: model.RequestAuditPayload(`{
 			"body_kind":"json",
 			"body_json":{"choices":[{"message":{"content":"complete answer content"}}]}
@@ -119,6 +123,16 @@ func TestBuildRequestAuditResponseAnswerReturnsFullTextWithoutWirePayload(t *tes
 	assert.Equal(t, "answer", response["payload_section"])
 	assert.NotContains(t, response, "client_response")
 	assert.NotContains(t, response, "response")
+	assert.NotContains(t, response, "question_text")
+	overview := buildRequestAuditResponseWithSelection(audit, nil, requestAuditPayloadNone)
+	assert.Equal(t, question, overview["question_text"])
+	assert.Equal(t, preview, overview["aggregated_text"])
+	conversation := buildRequestAuditResponseWithSelection(audit, nil, requestAuditPayloadConversation)
+	assert.Equal(t, "complete question", conversation["question_text"])
+	assert.Equal(t, "complete answer content", conversation["aggregated_text"])
+	for _, field := range []string{"client_request", "client_response", "upstream_request", "upstream_response", "request", "response", "trace"} {
+		assert.NotContains(t, conversation, field)
+	}
 }
 
 func TestBuildRequestAuditResponseTraceOmitsNestedWirePayloads(t *testing.T) {

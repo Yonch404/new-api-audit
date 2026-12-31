@@ -203,9 +203,11 @@ func TestRequestAuditBodiesAndLogPreviewsRequireAdminSession(t *testing.T) {
 	require.NoError(t, model.CreateUserAccessToken(admin.Id, &token, service.AccessTokenMaxPerUser))
 
 	preview := "private answer preview"
+	question := "private question preview"
 	audit := model.RequestAudit{
 		RequestID: "req-123", TaskID: "task-123", MjID: "mj-123", AggregatedTextPreview: &preview,
-		RequestPayload: `{"body_text":"private request body"}`,
+		QuestionTextPreview: &question,
+		RequestPayload:      `{"body_json":{"input":"private question preview","instructions":"private request body"}}`,
 	}
 	require.NoError(t, model.UpsertRequestAudit(&audit))
 	apiKey := model.Token{UserId: admin.Id, Key: "auditlogreadonly", Status: common.TokenStatusEnabled}
@@ -213,7 +215,7 @@ func TestRequestAuditBodiesAndLogPreviewsRequireAdminSession(t *testing.T) {
 	require.NoError(t, model.LOG_DB.Create(&model.Log{RequestId: audit.RequestID, Type: model.LogTypeConsume, UserId: admin.Id, TokenId: apiKey.Id, CreatedAt: common.GetTimestamp()}).Error)
 	engine := gin.New()
 	SetApiRouter(engine)
-	for _, path := range []string{"/api/request-audit/req-123", "/api/request-audit/task/task-123", "/api/request-audit/mj/mj-123", "/api/log/"} {
+	for _, path := range []string{"/api/request-audit/req-123", "/api/request-audit/req-123?payload=conversation", "/api/request-audit/task/task-123", "/api/request-audit/mj/mj-123", "/api/log/"} {
 		for _, tc := range []struct{ name, credential string }{
 			{"admin session", adminSession.AccessToken}, {"ordinary session", memberSession.AccessToken},
 			{"scoped admin token", pat}, {"legacy admin token", legacy},
@@ -230,18 +232,26 @@ func TestRequestAuditBodiesAndLogPreviewsRequireAdminSession(t *testing.T) {
 					assert.Contains(t, body, audit.RequestID)
 					if tc.credential == adminSession.AccessToken {
 						assert.Contains(t, body, preview)
+						assert.Contains(t, body, question)
 					} else {
 						assert.NotContains(t, body, preview)
+						assert.NotContains(t, body, question)
 					}
 					return
 				}
 				if tc.credential == adminSession.AccessToken {
 					require.Equal(t, http.StatusOK, recorder.Code, body)
+					if strings.HasSuffix(path, "?payload=conversation") {
+						assert.Contains(t, body, question)
+						assert.NotContains(t, body, "private request body")
+						return
+					}
 					assert.Contains(t, body, "private request body")
 					return
 				}
 				assert.Equal(t, http.StatusForbidden, recorder.Code, body)
 				assert.NotContains(t, body, "private request body")
+				assert.NotContains(t, body, question)
 				if tc.credential == pat || tc.credential == legacy {
 					assert.Contains(t, body, "AUTH_SESSION_REQUIRED")
 				}
@@ -263,6 +273,7 @@ func TestRequestAuditBodiesAndLogPreviewsRequireAdminSession(t *testing.T) {
 			body := recorder.Body.String()
 			assert.Contains(t, body, audit.RequestID)
 			assert.NotContains(t, body, preview)
+			assert.NotContains(t, body, question)
 			assert.NotContains(t, body, "private request body")
 		})
 	}

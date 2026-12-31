@@ -10,6 +10,66 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestRequestAuditQuestionUsesOnlyCurrentClientInput(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, body, want string
+	}{
+		{"Responses string", "/v1/responses", `{"input":"继续","instructions":"system"}`, "继续"},
+		{"Responses multimodal", "/v1/responses", `{"input":[{"role":"user","content":"old"},{"role":"assistant","content":"reply"},{"role":"user","content":[{"type":"input_text","text":"看图"},{"type":"input_image","image_url":"secret"},{"type":"input_text","text":"解释"}]}]}`, "看图\n解释"},
+		{"tool continuation", "/v1/responses", `{"input":[{"role":"user","content":"old"},{"type":"function_call_output","output":"not a question"}]}`, ""},
+		{"new request after tool", "/v1/responses", `{"previous_response_id":"old","input":[{"type":"custom_tool_call_output","output":"result"},{"role":"user","content":"新的任务"}]}`, "新的任务"},
+		{"Codex context", "/v1/responses", `{"input":[{"role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for repo\n<INSTRUCTIONS>secret</INSTRUCTIONS>\n<environment_context>env</environment_context>"},{"type":"input_text","text":"# Context from my IDE:\n\n## Active file:\nfoo.go\n\n## My request for Codex:\n请修改\n  保持缩进"}]}]}`, "请修改\n  保持缩进"},
+		{"context only", "/v1/responses", `{"input":[{"role":"user","content":"old"},{"role":"user","content":"<environment_context>cwd</environment_context>"}]}`, ""},
+		{"pasted code preserved", "/v1/responses", `{"input":"解释这段代码\n<environment_context>test</environment_context>"}`, "解释这段代码\n<environment_context>test</environment_context>"},
+		{"chat tool", "/v1/chat/completions", `{"messages":[{"role":"user","content":"old"},{"role":"tool","content":"data"}]}`, ""},
+		{"chat image only", "/v1/chat/completions", `{"messages":[{"role":"user","content":"old"},{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image"}}]}]}`, ""},
+		{"chat text", "/v1/chat/completions", `{"messages":[{"role":"system","content":"rules"},{"role":"user","content":"a"},{"role":"user","content":"b"}]}`, "b"},
+		{"Claude tool result", "/v1/messages", `{"messages":[{"role":"user","content":[{"type":"tool_result","content":[{"type":"text","text":"result"}]}]}]}`, ""},
+		{"Claude mixed", "/v1/messages", `{"messages":[{"role":"user","content":[{"type":"tool_result","content":"hidden"},{"type":"text","text":"继续"}]}]}`, "继续"},
+		{"Gemini", "/v1beta/models/x:generateContent", `{"contents":[{"role":"model","parts":[{"text":"old"}]},{"role":"user","parts":[{"text":"hi"},{"thought":true,"text":"hidden"},{"inlineData":{"data":"image"}}]}]}`, "hi"},
+		{"Gemini function response", "", `{"contents":[{"role":"user","parts":[{"text":"old"}]},{"role":"user","parts":[{"functionResponse":{"response":{"text":"result"}}}]}]}`, ""},
+		{"Gemini implicit user", "", `{"contents":[{"parts":[{"text":"question"}]}]}`, "question"},
+		{"image", "/v1/images/generations", `{"prompt":"画风景"}`, "画风景"},
+		{"completion", "/v1/completions", `{"prompt":["first","second"]}`, "first\nsecond"},
+		{"embedding", "/v1/embeddings", `{"input":"not a question"}`, ""},
+		{"malformed", "/v1/responses", `{"input":[null,{"role":"user","content":{}}]}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var body map[string]any
+			require.NoError(t, common.UnmarshalJsonStr(tc.body, &body))
+			audit := RequestAudit{RoutePath: tc.path}
+			payload := map[string]any{"body_kind": "json", "body_json": body, "body_text": tc.body}
+			SetRequestAuditQuestionPreview(&audit, payload)
+			require.NotNil(t, audit.QuestionTextPreview)
+			assert.Equal(t, tc.want, *audit.QuestionTextPreview)
+			raw, err := common.Marshal(payload)
+			require.NoError(t, err)
+			audit.RequestPayload = RequestAuditPayload(raw)
+			assert.Equal(t, tc.want, audit.QuestionText())
+		})
+	}
+}
+
+func TestRequestAuditStoredQuestionBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name, payload, want string
+	}{
+		{"wrapped create", `{"body_kind":"websocket","frames":[{"body":{"type":"response.create","input":"outer","response":{"input":"inner"}}},{"body":{"type":"response.cancel"}}]}`, "inner"},
+		{"text-only frame", `{"body_kind":"websocket","frames":[{"text":"{\"type\":\"response.create\",\"input\":\"hello\"}"}]}`, "hello"},
+		{"control only", `{"body_kind":"websocket","frames":[{"body":{"type":"response.cancel","input":"ignore"}}]}`, ""},
+		{"tool continuation", `{"body_kind":"websocket","frames":[{"body":{"type":"response.create","previous_response_id":"x","input":[{"type":"custom_tool_call_output","output":"tool result"}]}}]}`, ""},
+		{"raw before filtered", `{"body_kind":"json","body_json":{"input":"filtered"},"body_text":"{\"input\":\"original\"}"}`, "original"},
+		{"truncated", `{"body_truncated":true,"body_json":{"input":"incomplete"}}`, ""},
+		{"form", `{"body_kind":"multipart","body_form":{"prompt":["edit image"]}}`, "edit image"},
+		{"unreadable", `{"body_text":"broken"`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			audit := RequestAudit{RequestPayload: RequestAuditPayload(tc.payload)}
+			assert.Equal(t, tc.want, audit.QuestionText())
+		})
+	}
+}
+
 func TestResponsesAuditExtractsAnswerAcrossEvents(t *testing.T) {
 	const created = `data: {"type":"response.created","response":{"reasoning":{"summary":"detailed"},"output":[]}}`
 	const reasoning = `data: {"type":"response.reasoning_summary_text.done","text":"Thinking"}`
@@ -219,17 +279,17 @@ func TestAuditAnswerAndPreviewPreserveOutputText(t *testing.T) {
 		require.Equal(t, answer, payload[RequestAuditAggregatedTextPreviewKey])
 	}
 	// The last character within the preview budget may itself be whitespace.
-	prefix := strings.Repeat("界", requestAuditAggregatedTextPreviewRuneLimit-1) + " "
-	require.Equal(t, prefix+"...", buildRequestAuditAggregatedTextPreview(prefix+"x"))
+	prefix := strings.Repeat("界", requestAuditTextPreviewRuneLimit-1) + " "
+	require.Equal(t, prefix+"...", buildRequestAuditTextPreview(prefix+"x"))
 }
 
 func TestBuildRequestAuditAggregatedTextPreview_TruncatesByRune(t *testing.T) {
 	text := strings.Repeat("回答", 200)
 
-	preview := buildRequestAuditAggregatedTextPreview(text)
+	preview := buildRequestAuditTextPreview(text)
 
-	require.Equal(t, requestAuditAggregatedTextPreviewRuneLimit+3, len([]rune(preview)))
-	require.Equal(t, "...", string([]rune(preview)[requestAuditAggregatedTextPreviewRuneLimit:]))
+	require.Equal(t, requestAuditTextPreviewRuneLimit+3, len([]rune(preview)))
+	require.Equal(t, "...", string([]rune(preview)[requestAuditTextPreviewRuneLimit:]))
 }
 
 func TestAttachRequestAuditAggregatedTextPreviewStoresBoundedText(t *testing.T) {
@@ -250,7 +310,7 @@ func TestAttachRequestAuditAggregatedTextPreviewStoresBoundedText(t *testing.T) 
 
 	preview, ok := payload[RequestAuditAggregatedTextPreviewKey].(string)
 	require.True(t, ok)
-	require.LessOrEqual(t, len([]rune(preview)), requestAuditAggregatedTextPreviewRuneLimit+3)
+	require.LessOrEqual(t, len([]rune(preview)), requestAuditTextPreviewRuneLimit+3)
 }
 
 func TestSetRequestAuditAggregatedTextPreviewDistinguishesEmptyNewRecord(t *testing.T) {

@@ -16,55 +16,58 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQuery } from '@tanstack/react-query'
 import { useMemo, useRef } from 'react'
+import { useTranslation } from 'react-i18next'
 
+import { Button } from '@/components/ui/button'
 import {
   HoverCard,
   HoverCardContent,
   HoverCardTrigger,
 } from '@/components/ui/hover-card'
+import { Separator } from '@/components/ui/separator'
 
-import { getRequestAuditPayloadByRequestId } from '../../api'
+import { useAuditConversation } from '../../hooks/use-audit-conversation'
 
 const AUDIT_ANSWER_HOVER_DELAY_MS = 500
 const AUDIT_ANSWER_HOVER_CLOSE_DELAY_MS = 200
 const AUDIT_ANSWER_TEXT_SIZE = 'text-[13px] leading-relaxed'
 
-function AuditAnswerHoverContent(props: {
-  fallbackText: string
+function AuditHoverContent(props: {
+  question: string
+  answer: string
   requestId: string
 }) {
-  const fullAnswerQuery = useQuery({
-    queryKey: ['request-audit', 'payload', props.requestId, 'answer'],
-    queryFn: async () => {
-      const result = await getRequestAuditPayloadByRequestId(
-        props.requestId,
-        'answer'
-      )
-      if (!result.success || !result.data) {
-        throw new Error(result.message || 'Request audit unavailable')
-      }
-      return result.data.aggregated_text ?? null
-    },
-    enabled: props.requestId !== '',
-    placeholderData: props.fallbackText,
-    retry: false,
-    staleTime: Infinity,
-  })
-  const answerText = fullAnswerQuery.data ?? props.fallbackText
-
+  const { t } = useTranslation()
+  const conversation = useAuditConversation(
+    props.requestId,
+    props.question,
+    props.answer
+  )
   return (
     <div
       className='min-w-0 [overflow-wrap:anywhere] whitespace-pre-wrap'
-      aria-busy={fullAnswerQuery.isFetching}
+      aria-busy={conversation.isFetching}
     >
-      {answerText}
+      {conversation.question && (
+        <>
+          <div className='text-muted-foreground text-xs font-medium'>
+            {t('User Question')}
+          </div>
+          <div>{conversation.question}</div>
+          <Separator className='my-2' />
+          <div className='text-muted-foreground text-xs font-medium'>
+            {t('Answer Content')}
+          </div>
+        </>
+      )}
+      {conversation.answer || '—'}
     </div>
   )
 }
 
 export function CommonLogAuditPreview(props: {
+  questionText?: string
   answerText?: string
   hasAudit?: boolean
   requestId?: string
@@ -73,11 +76,13 @@ export function CommonLogAuditPreview(props: {
   onOpen: (requestId: string) => void
 }) {
   const requestId = props.requestId?.trim() ?? ''
+  const questionPreview = props.questionText?.trim() ?? ''
   const answerPreview = props.answerText ?? ''
-  const canOpen = requestId !== '' && (props.hasAudit || answerPreview !== '')
+  const hasPreview = Boolean(questionPreview || answerPreview)
+  const canOpen = requestId !== '' && (props.hasAudit || hasPreview)
   const displayText = answerPreview || '—'
   let nativeTitle: string | undefined
-  if (!answerPreview) {
+  if (!hasPreview) {
     nativeTitle = canOpen ? props.auditLabel : props.unavailableLabel
   }
   const cursorPositionRef = useRef({ x: 0, y: 0 })
@@ -107,9 +112,10 @@ export function CommonLogAuditPreview(props: {
         delay={AUDIT_ANSWER_HOVER_DELAY_MS}
         closeDelay={AUDIT_ANSWER_HOVER_CLOSE_DELAY_MS}
         render={
-          <button
+          <Button
             type='button'
-            className={`focus-visible:ring-ring block w-full min-w-0 border-0 bg-transparent p-0 text-left focus-visible:ring-2 focus-visible:outline-none disabled:cursor-default ${AUDIT_ANSWER_TEXT_SIZE}`}
+            variant='ghost'
+            className={`focus-visible:ring-ring block h-auto w-full min-w-0 border-0 bg-transparent p-0 text-left font-normal hover:bg-transparent focus-visible:ring-2 focus-visible:outline-none disabled:cursor-default ${AUDIT_ANSWER_TEXT_SIZE}`}
             data-disable-active-scale
             aria-label={props.auditLabel}
             title={nativeTitle}
@@ -133,11 +139,22 @@ export function CommonLogAuditPreview(props: {
           />
         }
       >
-        <span className='text-muted-foreground hover:text-foreground line-clamp-2 break-all whitespace-normal transition-colors'>
-          {displayText}
-        </span>
+        {questionPreview ? (
+          <>
+            <span className='text-foreground block truncate'>
+              {questionPreview}
+            </span>
+            <span className='text-muted-foreground block truncate'>
+              {displayText}
+            </span>
+          </>
+        ) : (
+          <span className='text-muted-foreground hover:text-foreground line-clamp-2 break-all whitespace-normal transition-colors'>
+            {displayText}
+          </span>
+        )}
       </HoverCardTrigger>
-      {answerPreview && (
+      {hasPreview && (
         <HoverCardContent
           role='tooltip'
           align='start'
@@ -147,8 +164,9 @@ export function CommonLogAuditPreview(props: {
           sideOffset={10}
           className={`max-h-64 w-80 max-w-[calc(100vw-2rem)] overflow-x-hidden overflow-y-auto overscroll-contain p-3 text-left ${AUDIT_ANSWER_TEXT_SIZE}`}
         >
-          <AuditAnswerHoverContent
-            fallbackText={answerPreview}
+          <AuditHoverContent
+            question={questionPreview}
+            answer={answerPreview}
             requestId={requestId}
           />
         </HoverCardContent>

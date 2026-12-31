@@ -18,9 +18,10 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
 import { Check, Clipboard, Copy, FileJson, Link2, Route } from 'lucide-react'
-import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
+import { lazy, Suspense, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { CopyButton } from '@/components/copy-button'
 import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -45,6 +46,7 @@ import { formatNumber, formatTimestampToDate } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
 import { getRequestAuditPayloadByRequestId } from '../../api'
+import { useAuditConversation } from '../../hooks/use-audit-conversation'
 import type {
   RequestAuditPayloadSection,
   RequestAuditRecord,
@@ -269,6 +271,38 @@ function AuditSection({
   )
 }
 
+function AuditTextSection(props: {
+  title: string
+  text: string
+  fullText?: string
+  copyLabel?: string
+}) {
+  const { t } = useTranslation()
+  if (!props.text) return null
+  return (
+    <AuditSection
+      title={props.title}
+      action={
+        <CopyButton
+          value={props.fullText ?? ''}
+          disabled={!props.fullText}
+          variant='outline'
+          size='xs'
+          aria-label={
+            props.copyLabel ?? t('Copy {{field}}', { field: props.title })
+          }
+        >
+          {t('Copy')}
+        </CopyButton>
+      }
+    >
+      <div className='bg-background max-h-72 w-full max-w-full min-w-0 overflow-x-hidden overflow-y-auto rounded-lg border p-3 text-sm leading-relaxed [overflow-wrap:anywhere] whitespace-pre-wrap'>
+        {props.text}
+      </div>
+    </AuditSection>
+  )
+}
+
 function MetricCard({
   label,
   value,
@@ -405,21 +439,18 @@ export function RequestAuditDialog({
   const [activeDetailTab, setActiveDetailTab] =
     useState<RequestAuditPayloadTab>('trace')
   const [relatedFilter, setRelatedFilter] = useState(RELATED_FILTER_ALL)
-  const [copiedKey, setCopiedKey] = useState<string | null>(null)
-
-  useEffect(() => {
+  const [lastCopy, setCopiedKey] = useState<string | null>(null)
+  const copiedKey = copiedText == null ? null : lastCopy
+  const requestId = auditRecord?.request_id?.trim() ?? ''
+  const openRequestId = open ? requestId : null
+  const [previousRequestId, setPreviousRequestId] = useState(openRequestId)
+  if (previousRequestId !== openRequestId) {
+    setPreviousRequestId(openRequestId)
     setActiveDetailTab('trace')
     setRelatedFilter(RELATED_FILTER_ALL)
     setCopiedKey(null)
-  }, [auditRecord?.request_id, open])
+  }
 
-  useEffect(() => {
-    if (copiedText == null) {
-      setCopiedKey(null)
-    }
-  }, [copiedText])
-
-  const requestId = auditRecord?.request_id?.trim() ?? ''
   const startedAt = formatTimestampToDate(
     auditRecord?.started_at,
     'milliseconds'
@@ -445,19 +476,12 @@ export function RequestAuditDialog({
     retry: false,
     staleTime: Infinity,
   })
-  const answerPreview = getAuditAggregatedText(auditRecord) ?? ''
-  const fullAnswerQuery = useQuery({
-    queryKey: ['request-audit', 'payload', requestId, 'answer'],
-    queryFn: async () => {
-      const answerRecord = await fetchRequestAuditSection(requestId, 'answer')
-      return getAuditAggregatedText(answerRecord)
-    },
-    enabled: open && requestId !== '',
-    placeholderData: answerPreview,
-    retry: false,
-    staleTime: Infinity,
-  })
-  const aggregatedText = fullAnswerQuery.data ?? answerPreview
+  const conversation = useAuditConversation(
+    requestId,
+    auditRecord?.question_text ?? '',
+    getAuditAggregatedText(auditRecord) ?? '',
+    open
+  )
   const activeDetailPayload = getPayloadValue(
     activePayloadQuery.data,
     activePayloadSection
@@ -495,7 +519,7 @@ export function RequestAuditDialog({
       Array.isArray(auditRecord?.related_records)
         ? auditRecord.related_records
         : [],
-    [auditRecord?.related_records]
+    [auditRecord]
   )
 
   const relatedFilters = useMemo(() => {
@@ -683,36 +707,17 @@ export function RequestAuditDialog({
                 </div>
               </AuditSection>
 
-              {aggregatedText && (
-                <AuditSection
-                  title={t('Answer Content')}
-                  action={
-                    <Button
-                      type='button'
-                      variant='outline'
-                      size='xs'
-                      disabled={
-                        !fullAnswerQuery.data ||
-                        fullAnswerQuery.isPlaceholderData
-                      }
-                      onClick={() =>
-                        handleCopy('answer-content', aggregatedText)
-                      }
-                    >
-                      {copiedKey === 'answer-content' ? (
-                        <Check data-icon='inline-start' />
-                      ) : (
-                        <Copy data-icon='inline-start' />
-                      )}
-                      {t('Copy')}
-                    </Button>
-                  }
-                >
-                  <div className='bg-background max-h-72 w-full max-w-full min-w-0 overflow-x-hidden overflow-y-auto rounded-lg border p-3 text-sm leading-relaxed [overflow-wrap:anywhere] whitespace-pre-wrap'>
-                    {aggregatedText}
-                  </div>
-                </AuditSection>
-              )}
+              <AuditTextSection
+                title={t('User Question')}
+                text={conversation.question}
+                fullText={conversation.fullQuestion}
+              />
+              <AuditTextSection
+                title={t('Answer Content')}
+                text={conversation.answer}
+                fullText={conversation.fullAnswer}
+                copyLabel={conversation.question ? undefined : t('Copy')}
+              />
 
               <div className='grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-2'>
                 <AuditSection
@@ -778,7 +783,11 @@ export function RequestAuditDialog({
                       value={formatTimestampToDate(auditRecord.created_at)}
                       mono
                     />
-                    <DetailRow label={t('Finished At')} value={finishedAt} mono />
+                    <DetailRow
+                      label={t('Finished At')}
+                      value={finishedAt}
+                      mono
+                    />
                   </div>
                 </AuditSection>
 

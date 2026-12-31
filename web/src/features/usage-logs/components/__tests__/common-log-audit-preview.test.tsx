@@ -20,9 +20,18 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { ReactElement } from 'react'
-import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  test,
+  vi,
+} from 'vitest'
 
 import { CommonLogAuditPreview } from '../columns/common-log-audit-preview'
+import { RequestAuditDialog } from '../dialogs/request-audit-dialog'
 
 const getRequestAuditPayloadByRequestId = vi.hoisted(() => vi.fn())
 
@@ -34,12 +43,26 @@ function renderPreview(ui: ReactElement) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
-  return render(
-    <QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>
-  )
+  return render(ui, {
+    wrapper: (props) => (
+      <QueryClientProvider client={queryClient}>
+        {props.children}
+      </QueryClientProvider>
+    ),
+  })
 }
 
 describe('common log audit preview', () => {
+  beforeAll(() => {
+    Object.defineProperty(HTMLElement.prototype, 'getAnimations', {
+      configurable: true,
+      value: () => [],
+    })
+    return () => {
+      Reflect.deleteProperty(HTMLElement.prototype, 'getAnimations')
+    }
+  })
+
   beforeEach(() => {
     getRequestAuditPayloadByRequestId.mockReset()
     getRequestAuditPayloadByRequestId.mockResolvedValue({
@@ -50,6 +73,120 @@ describe('common log audit preview', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  test('keeps the question and tool answer on separate single lines and loads both on hover', async () => {
+    vi.useFakeTimers()
+    const question = 'First line\nSecond line'
+    getRequestAuditPayloadByRequestId.mockResolvedValueOnce({
+      success: true,
+      data: {
+        question_text: 'Complete question',
+        aggregated_text: '[exec]\ngit status',
+      },
+    })
+    const view = renderPreview(
+      <CommonLogAuditPreview
+        questionText={question}
+        answerText='[exec]...'
+        requestId='req-tools'
+        auditLabel='Audit'
+        unavailableLabel='Unavailable'
+        onOpen={vi.fn()}
+      />
+    )
+    const preview = screen.getByRole('button', { name: 'Audit' })
+    expect(screen.getByText('First line Second line')).toHaveClass('truncate')
+    expect(screen.getByText('[exec]...')).toHaveClass('truncate')
+    expect(preview.textContent).toBe(`${question}[exec]...`)
+    expect(getRequestAuditPayloadByRequestId).not.toHaveBeenCalled()
+    fireEvent.pointerEnter(preview, { pointerType: 'mouse' })
+    fireEvent.mouseEnter(preview)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500)
+      await vi.runOnlyPendingTimersAsync()
+    })
+    const tooltip = screen.getByRole('tooltip')
+    expect(tooltip).toHaveTextContent('Complete question')
+    expect(tooltip).toHaveTextContent('[exec] git status')
+    expect(getRequestAuditPayloadByRequestId).toHaveBeenCalledWith(
+      'req-tools',
+      'conversation'
+    )
+    vi.useRealTimers()
+    const user = userEvent.setup()
+    view.rerender(
+      <RequestAuditDialog
+        open
+        loading={false}
+        onOpenChange={vi.fn()}
+        onOpenRequestAudit={vi.fn()}
+        auditRecord={{
+          request_id: 'req-tools',
+          question_text: question,
+          aggregated_text: '[exec]...',
+        }}
+      />
+    )
+    await user.click(
+      await screen.findByRole('button', { name: 'Copy User Question' })
+    )
+    expect(await navigator.clipboard.readText()).toBe('Complete question')
+    await user.click(
+      screen.getByRole('button', { name: 'Copy Answer Content' })
+    )
+    expect(await navigator.clipboard.readText()).toBe('[exec]\ngit status')
+    expect(
+      getRequestAuditPayloadByRequestId.mock.calls.filter(
+        ([, section]) => section === 'conversation'
+      )
+    ).toHaveLength(1)
+  })
+
+  test('omits the question section for an answer-only dialog', async () => {
+    renderPreview(
+      <RequestAuditDialog
+        open
+        loading={false}
+        onOpenChange={vi.fn()}
+        onOpenRequestAudit={vi.fn()}
+        auditRecord={{
+          request_id: 'req-answer',
+          question_text: '',
+          aggregated_text: 'preview',
+        }}
+      />
+    )
+    expect(await screen.findByText('Loaded full answer')).toBeVisible()
+    expect(screen.queryByText('User Question')).not.toBeInTheDocument()
+  })
+
+  test('keeps a question-only record actionable and preserves it when loading fails', async () => {
+    vi.useFakeTimers()
+    const onOpen = vi.fn()
+    getRequestAuditPayloadByRequestId.mockRejectedValueOnce(
+      new Error('unavailable')
+    )
+    renderPreview(
+      <CommonLogAuditPreview
+        questionText='Question only'
+        requestId='req-question'
+        auditLabel='Audit'
+        unavailableLabel='Unavailable'
+        onOpen={onOpen}
+      />
+    )
+    const preview = screen.getByRole('button', { name: 'Audit' })
+    expect(preview).toHaveTextContent('Question only—')
+    fireEvent.pointerEnter(preview, { pointerType: 'mouse' })
+    fireEvent.mouseEnter(preview)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500)
+      await vi.runOnlyPendingTimersAsync()
+    })
+    expect(screen.getByRole('tooltip')).toHaveTextContent('Question only')
+    fireEvent.click(preview)
+    expect(onOpen).toHaveBeenCalledWith('req-question')
   })
 
   test('collapses blank lines within the two-line list preview', () => {
@@ -99,7 +236,8 @@ describe('common log audit preview', () => {
   test('loads the full answer in a matching-size themed popup after a half-second hover', async () => {
     vi.useFakeTimers()
     const answerText = 'Short answer preview'
-    const fullAnswerText = '  First complete answer line\nSecond complete answer line.\n'
+    const fullAnswerText =
+      '  First complete answer line\nSecond complete answer line.\n'
     getRequestAuditPayloadByRequestId.mockResolvedValue({
       success: true,
       data: { aggregated_text: fullAnswerText },

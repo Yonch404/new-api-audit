@@ -138,7 +138,7 @@ func TestRequestAuditPayloadGORMStoresCompressedAndReadsPlaintext(t *testing.T) 
 	assert.Equal(t, original, loaded.ResponsePayload)
 }
 
-func TestGetAggregatedTextsUsesStoredPreviewAndFallsBackForLegacyRows(t *testing.T) {
+func TestRequestAuditPreviewsUseStoredTextAndFallBackForLegacyAnswers(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate(&RequestAudit{}))
@@ -149,6 +149,7 @@ func TestGetAggregatedTextsUsesStoredPreviewAndFallsBackForLegacyRows(t *testing
 	})
 
 	storedPreview := "new record preview"
+	question := "question with a damaged legacy answer"
 	emptyPreview := ""
 	stalePreview := "detailed"
 	audits := []RequestAudit{
@@ -171,6 +172,11 @@ func TestGetAggregatedTextsUsesStoredPreviewAndFallsBackForLegacyRows(t *testing
 			]}`),
 		},
 		{
+			RequestID:           "req-corrupt",
+			QuestionTextPreview: &question,
+			ResponsePayload:     RequestAuditPayload(requestAuditPayloadCompressionPrefix + "invalid"),
+		},
+		{
 			RequestID: "req-legacy",
 			ResponsePayload: RequestAuditPayload(`{
 				"body_kind":"json",
@@ -189,14 +195,70 @@ func TestGetAggregatedTextsUsesStoredPreviewAndFallsBackForLegacyRows(t *testing
 	}
 	require.NoError(t, db.Create(&audits).Error)
 
-	previews, err := GetAggregatedTextsByRequestIDs([]string{"req-preview", "req-empty", "req-ws", "req-legacy", "req-responses"})
+	previews, err := GetRequestAuditPreviewsByRequestIDs([]string{"req-preview", "req-empty", "req-ws", "req-corrupt", "req-legacy", "req-responses"})
 
 	require.NoError(t, err)
-	assert.Equal(t, "new record preview", previews["req-preview"])
-	assert.Equal(t, "", previews["req-empty"])
-	assert.Equal(t, "[exec]\nget(1)", previews["req-ws"])
-	assert.Equal(t, "legacy full answer", previews["req-legacy"])
-	assert.Equal(t, "Recovered answer", previews["req-responses"])
+	assert.Equal(t, "new record preview", previews["req-preview"].Answer)
+	assert.Equal(t, "", previews["req-empty"].Answer)
+	assert.Equal(t, "[exec]\nget(1)", previews["req-ws"].Answer)
+	assert.Equal(t, RequestAuditPreview{Question: question}, previews["req-corrupt"])
+	assert.Equal(t, "legacy full answer", previews["req-legacy"].Answer)
+	assert.Equal(t, "Recovered answer", previews["req-responses"].Answer)
+}
+
+func TestRequestAuditQuestionBackfillResumesWithoutChangingOriginalRecords(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	oldDB, oldType := LOG_DB, common.LogDatabaseType()
+	LOG_DB = db
+	common.SetLogDatabaseType(common.DatabaseTypeSQLite)
+	t.Cleanup(func() {
+		LOG_DB = oldDB
+		common.SetLogDatabaseType(oldType)
+		require.NoError(t, sqlDB.Close())
+	})
+	require.NoError(t, migrateRequestAudits())
+	question := strings.Repeat("🌏", 10000)
+	answer, existing := "answer", "already stored"
+	audits := []RequestAudit{
+		{RequestID: "old", UpdatedAt: 100, RequestPayload: RequestAuditPayload(`{"body_json":{"input":"` + question + `"}}`), AggregatedTextPreview: &answer},
+		{RequestID: "tool", RouteGroup: "responses_websocket", RequestPayload: `{"body_kind":"websocket","frames":[{"body":{"type":"response.create","input":[{"type":"function_call_output","output":"result"}]}}]}`},
+		{RequestID: "bad", RequestPayload: RequestAuditPayload(requestAuditPayloadCompressionPrefix + "invalid")},
+		{RequestID: "new", QuestionTextPreview: &existing, RequestPayload: `{"body_json":{"input":"do not overwrite"}}`},
+	}
+	require.NoError(t, db.Create(&audits).Error)
+	next, err := BackfillRequestAuditQuestions(t.Context(), 0, 2)
+	require.NoError(t, err)
+	assert.Equal(t, audits[1].ID, next)
+	for _, id := range []string{"tool", "bad"} {
+		audit, err := GetRequestAuditOverviewByRequestID(id)
+		require.NoError(t, err)
+		require.NotNil(t, audit.QuestionTextPreview)
+		assert.Empty(t, *audit.QuestionTextPreview)
+	}
+	pending, err := GetRequestAuditOverviewByRequestID("old")
+	require.NoError(t, err)
+	assert.Nil(t, pending.QuestionTextPreview)
+	// A restart loses the cursor. NULL marks the remaining work.
+	next, err = BackfillRequestAuditQuestions(t.Context(), 0, 2)
+	require.NoError(t, err)
+	assert.Zero(t, next)
+	full, err := GetRequestAuditByRequestID("old")
+	require.NoError(t, err)
+	assert.Equal(t, question, full.QuestionText())
+	assert.False(t, full.HasCompleteQuestionPreview())
+	assert.Equal(t, audits[0].RequestPayload, full.RequestPayload)
+	assert.Equal(t, int64(100), full.UpdatedAt)
+	logs := []*Log{{RequestId: "old"}, {RequestId: "new"}, {RequestId: "unknown"}}
+	hydrateLogAuditPreviews(logs)
+	assert.Equal(t, strings.Repeat("🌏", 240)+"...", logs[0].QuestionText)
+	assert.Equal(t, answer, logs[0].AggregatedText)
+	assert.Equal(t, existing, logs[1].QuestionText)
+	assert.True(t, logs[1].HasRequestAudit)
+	assert.False(t, logs[2].HasRequestAudit)
 }
 
 func TestRequestAuditOverviewAndPayloadLoaderReadOnlySelectedLargeFields(t *testing.T) {
@@ -260,9 +322,9 @@ func TestRequestAuditRoutesStorageAndLinkedLogsAcrossDatabases(t *testing.T) {
 	assert.Empty(t, overview.ResponsePayload)
 	require.NoError(t, LoadRequestAuditPayloads(overview, RequestAuditResponsePayload))
 	assert.Equal(t, audit.ResponsePayload, overview.ResponsePayload)
-	previews, err := GetAggregatedTextsByRequestIDs([]string{audit.RequestID})
+	previews, err := GetRequestAuditPreviewsByRequestIDs([]string{audit.RequestID})
 	require.NoError(t, err)
-	assert.Equal(t, preview, previews[audit.RequestID])
+	assert.Equal(t, preview, previews[audit.RequestID].Answer)
 	linked, err := GetRequestLogsByRequestID(audit.RequestID)
 	require.NoError(t, err)
 	require.Len(t, linked, 1)

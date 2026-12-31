@@ -77,6 +77,7 @@ type Log struct {
 	RequestId         string `json:"request_id,omitempty" gorm:"type:varchar(64);index:idx_logs_request_id;default:''"`
 	UpstreamRequestId string `json:"upstream_request_id,omitempty" gorm:"type:varchar(128);index:idx_logs_upstream_request_id;default:''"`
 	Other             string `json:"other"`
+	QuestionText      string `json:"question_text,omitempty" gorm:"-"`
 	AggregatedText    string `json:"aggregated_text,omitempty" gorm:"-"`
 	HasRequestAudit   bool   `json:"has_request_audit,omitempty" gorm:"-"`
 }
@@ -486,7 +487,7 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 	}
 }
 
-func hydrateLogsAggregatedText(logs []*Log) {
+func hydrateLogAuditPreviews(logs []*Log) {
 	if len(logs) == 0 {
 		return
 	}
@@ -500,17 +501,18 @@ func hydrateLogsAggregatedText(logs []*Log) {
 	if len(requestIDs) == 0 {
 		return
 	}
-	aggregatedTextMap, err := GetAggregatedTextsByRequestIDs(requestIDs)
+	previews, err := GetRequestAuditPreviewsByRequestIDs(requestIDs)
 	if err != nil {
-		common.SysError("failed to hydrate log aggregated text: " + err.Error())
+		common.SysError("failed to hydrate log audit previews: " + err.Error())
 		return
 	}
 	for i := range logs {
 		if logs[i] == nil || logs[i].RequestId == "" {
 			continue
 		}
-		aggregatedText, hasRequestAudit := aggregatedTextMap[logs[i].RequestId]
-		logs[i].AggregatedText = aggregatedText
+		preview, hasRequestAudit := previews[logs[i].RequestId]
+		logs[i].QuestionText = preview.Question
+		logs[i].AggregatedText = preview.Answer
 		logs[i].HasRequestAudit = hasRequestAudit
 	}
 }
@@ -630,7 +632,7 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 	}
 
 	if !filter.ExcludeAuditPreview {
-		hydrateLogsAggregatedText(logs)
+		hydrateLogAuditPreviews(logs)
 	}
 
 	return logs, total, err

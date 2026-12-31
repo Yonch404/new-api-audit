@@ -999,6 +999,8 @@ func TestResponsesWSAuditRetryRateLimitAndTruncation(t *testing.T) {
 			assert.Equal(t, http.StatusTooManyRequests, audit.StatusCode)
 			assert.Equal(t, fixture.user.Id, audit.UserId)
 			assert.Equal(t, "start", gjson.Get(string(audit.RequestPayload), "frames.0.body.input").Str)
+			require.NotNil(t, audit.QuestionTextPreview)
+			assert.Equal(t, "start", *audit.QuestionTextPreview)
 			assert.False(t, gjson.Get(string(audit.TracePayload), "upstream_request.frames").Exists())
 		})
 	}

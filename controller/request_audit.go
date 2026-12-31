@@ -19,6 +19,7 @@ const (
 	requestAuditPayloadNone             requestAuditPayloadSelection = ""
 	requestAuditPayloadAll              requestAuditPayloadSelection = "all"
 	requestAuditPayloadAnswer           requestAuditPayloadSelection = "answer"
+	requestAuditPayloadConversation     requestAuditPayloadSelection = "conversation"
 	requestAuditPayloadTrace            requestAuditPayloadSelection = "trace"
 	requestAuditPayloadClientRequest    requestAuditPayloadSelection = "client_request"
 	requestAuditPayloadUpstreamRequest  requestAuditPayloadSelection = "upstream_request"
@@ -168,6 +169,11 @@ func buildRequestAuditResponseWithSelection(audit *model.RequestAudit, relatedRe
 		"payloads_loaded":     selection == requestAuditPayloadAll,
 		"related_records":     relatedRecords,
 	}
+	if selection == requestAuditPayloadConversation || selection == requestAuditPayloadAll {
+		response["question_text"] = audit.QuestionText()
+	} else if selection == requestAuditPayloadNone && audit.QuestionTextPreview != nil {
+		response["question_text"] = *audit.QuestionTextPreview
+	}
 	if selection != requestAuditPayloadNone && selection != requestAuditPayloadAll {
 		response["payload_section"] = string(selection)
 	}
@@ -199,6 +205,8 @@ func (selection requestAuditPayloadSelection) modelFields() model.RequestAuditPa
 	switch selection {
 	case requestAuditPayloadAll:
 		return model.RequestAuditAllPayloads
+	case requestAuditPayloadConversation:
+		return model.RequestAuditRequestPayload | model.RequestAuditResponsePayload
 	case requestAuditPayloadClientRequest:
 		return model.RequestAuditRequestPayload
 	case requestAuditPayloadAnswer, requestAuditPayloadClientResponse:
@@ -212,6 +220,9 @@ func (selection requestAuditPayloadSelection) modelFields() model.RequestAuditPa
 
 func loadRequestAuditPayloadSelection(audit *model.RequestAudit, selection requestAuditPayloadSelection) error {
 	fields := selection.modelFields()
+	if selection == requestAuditPayloadConversation && audit != nil && audit.HasCompleteQuestionPreview() {
+		fields &^= model.RequestAuditRequestPayload
+	}
 	needsLegacyPreview := audit != nil && audit.AggregatedTextPreview == nil
 	if needsLegacyPreview {
 		fields |= model.RequestAuditResponsePayload
@@ -230,7 +241,8 @@ func (selection requestAuditPayloadSelection) includesRequestPayload() bool {
 }
 
 func (selection requestAuditPayloadSelection) includesResponsePayload() bool {
-	return selection == requestAuditPayloadAll || selection == requestAuditPayloadAnswer || selection == requestAuditPayloadClientResponse
+	return selection == requestAuditPayloadAll || selection == requestAuditPayloadAnswer ||
+		selection == requestAuditPayloadConversation || selection == requestAuditPayloadClientResponse
 }
 
 func (selection requestAuditPayloadSelection) exposesResponsePayload() bool {
@@ -443,6 +455,7 @@ func getRequestAuditPayloadSelection(c *gin.Context) (requestAuditPayloadSelecti
 
 	switch payload {
 	case requestAuditPayloadAnswer,
+		requestAuditPayloadConversation,
 		requestAuditPayloadTrace,
 		requestAuditPayloadClientRequest,
 		requestAuditPayloadUpstreamRequest,

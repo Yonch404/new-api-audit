@@ -244,6 +244,7 @@ func RecordResponsesWSConnectionEvents(c *gin.Context, requestID, protocol strin
 		Method: http.MethodGet, RoutePath: c.Request.URL.Path, UserId: c.GetInt("id"), TokenId: c.GetInt("token_id"),
 		TracePayload: model.RequestAuditPayload(marshalAuditPart(trace)),
 	}
+	model.SetRequestAuditQuestionPreview(audit, nil)
 	model.SetRequestAuditAggregatedTextPreview(audit, nil)
 	return model.UpsertRequestAudit(audit)
 }

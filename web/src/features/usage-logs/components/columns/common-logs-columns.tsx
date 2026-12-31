@@ -78,8 +78,8 @@ import { LogCostDisplay } from '../log-cost-display'
 import { ModelBadge } from '../model-badge'
 import { RequestPluginLogMarker } from '../request-plugin-record'
 import { TimingMetricsCell, StreamTpsCell } from '../timing-metrics-cell'
-import { CommonLogAuditPreview } from './common-log-audit-preview'
 import { useUsageLogsContext } from '../usage-logs-provider'
+import { CommonLogAuditPreview } from './common-log-audit-preview'
 
 interface DetailSegment {
   text: string
@@ -846,6 +846,7 @@ export function useCommonLogsColumns(
 
                 return (
                   <CommonLogAuditPreview
+                    questionText={log.question_text}
                     answerText={log.aggregated_text}
                     hasAudit={log.has_request_audit}
                     requestId={log.request_id}

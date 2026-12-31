@@ -630,6 +630,7 @@ export interface UserInfo {
 
 export type RequestAuditPayloadSection =
   | 'answer'
+  | 'conversation'
   | 'trace'
   | 'client_request'
   | 'upstream_request'
@@ -671,6 +672,7 @@ export interface RequestAuditRecord extends RequestAuditRelatedRecord {
   started_at?: number
   finished_at?: number
   first_response_ms?: number
+  question_text?: string
   aggregated_text?: string
   payloads_loaded?: boolean
   payload_section?: RequestAuditPayloadSection
