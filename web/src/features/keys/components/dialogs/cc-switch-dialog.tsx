@@ -96,7 +96,8 @@ model_reasoning_effort = "high"
 
 [model_providers.custom]
 wire_api = "responses"
-supports_websockets = ${enableCodexWebSocket}`
+supports_websockets = ${enableCodexWebSocket}
+http_headers = { "x-openai-actor-authorization" = "custom" }`
     params.set('configFormat', 'toml')
     params.set('config', btoa(config))
   }

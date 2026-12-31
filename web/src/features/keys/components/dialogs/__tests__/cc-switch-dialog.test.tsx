@@ -48,6 +48,9 @@ function renderDialog(models = ['gpt-5.4', 'claude-sonnet-4-6']) {
 }
 
 describe('CC Switch model selection', () => {
+  const actorHeader =
+    'http_headers = { "x-openai-actor-authorization" = "custom" }'
+
   it('opens a Codex import link with Responses WebSocket enabled for the selected provider', async () => {
     const open = vi.spyOn(window, 'open').mockReturnValue(null)
     try {
@@ -79,6 +82,7 @@ describe('CC Switch model selection', () => {
       expect(root).toContain('model_provider = "custom"')
       expect(provider).toContain('wire_api = "responses"')
       expect(provider).toContain('supports_websockets = true')
+      expect(provider.split('\n')).toContain(actorHeader)
     } finally {
       localStorage.removeItem('status')
       open.mockRestore()
@@ -101,9 +105,11 @@ describe('CC Switch model selection', () => {
     await user.click(screen.getByRole('button', { name: 'Open CC Switch' }))
 
     const { searchParams } = new URL(String(open.mock.calls[0][0]))
-    expect(atob(searchParams.get('config') ?? '')).toContain(
-      'supports_websockets = false'
+    const [, provider] = atob(searchParams.get('config') ?? '').split(
+      '[model_providers.custom]'
     )
+    expect(provider).toContain('supports_websockets = false')
+    expect(provider.split('\n')).toContain(actorHeader)
     expect(searchParams.get('enabled')).toBe('true')
   })
 
