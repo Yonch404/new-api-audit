@@ -163,6 +163,14 @@ func TestGetAggregatedTextsUsesStoredPreviewAndFallsBackForLegacyRows(t *testing
 			ResponsePayload:       RequestAuditPayload(requestAuditPayloadCompressionPrefix + "invalid"),
 		},
 		{
+			RequestID:             "req-ws",
+			RouteGroup:            "responses_websocket",
+			AggregatedTextPreview: &emptyPreview,
+			ResponsePayload: RequestAuditPayload(`{"body_kind":"websocket","aggregated_text":"","frames":[
+				{"body":{"type":"response.output_item.done","item":{"type":"custom_tool_call","name":"exec","input":"get(1)"}}}
+			]}`),
+		},
+		{
 			RequestID: "req-legacy",
 			ResponsePayload: RequestAuditPayload(`{
 				"body_kind":"json",
@@ -181,11 +189,12 @@ func TestGetAggregatedTextsUsesStoredPreviewAndFallsBackForLegacyRows(t *testing
 	}
 	require.NoError(t, db.Create(&audits).Error)
 
-	previews, err := GetAggregatedTextsByRequestIDs([]string{"req-preview", "req-empty", "req-legacy", "req-responses"})
+	previews, err := GetAggregatedTextsByRequestIDs([]string{"req-preview", "req-empty", "req-ws", "req-legacy", "req-responses"})
 
 	require.NoError(t, err)
 	assert.Equal(t, "new record preview", previews["req-preview"])
 	assert.Equal(t, "", previews["req-empty"])
+	assert.Equal(t, "[exec]\nget(1)", previews["req-ws"])
 	assert.Equal(t, "legacy full answer", previews["req-legacy"])
 	assert.Equal(t, "Recovered answer", previews["req-responses"])
 }

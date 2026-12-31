@@ -175,8 +175,16 @@ func ExtractAggregatedTextFromAuditPayload(payload map[string]any) string {
 		return ""
 	}
 	if payload["body_kind"] == "websocket" {
-		text, _ := payload["aggregated_text"].(string)
-		return text
+		// Live captures aggregate before the frame limit is applied. A raw
+		// wire capture may only contain the retained frames.
+		if text, _ := payload["aggregated_text"].(string); text != "" {
+			return text
+		}
+		frames, err := common.Marshal(payload["frames"])
+		if err != nil {
+			return ""
+		}
+		return replayResponsesWSAnswer(ojson.GetBytesNoCopy(frames, "@this"))
 	}
 	bodyText, captured := payload["body_text"].(string)
 	kind, _ := payload["body_kind"].(string)

@@ -80,7 +80,7 @@ func BeginResponsesWSAudit(c *gin.Context, requestID, connectionID, protocol, ev
 		state.TracePayload["stream_id"] = streamID
 	}
 	limit := max(0, getRequestAuditMaxTextBytes())
-	audit := &ResponsesWSAudit{requestAuditState: state, byteLimit: limit, answer: model.NewResponsesAuditAnswer(limit, maxWSAuditFrames)}
+	audit := &ResponsesWSAudit{requestAuditState: state, byteLimit: limit, answer: model.NewResponsesWSAuditAnswer(limit, maxWSAuditFrames)}
 	audit.SetReference("event_id", eventID)
 	return audit
 }

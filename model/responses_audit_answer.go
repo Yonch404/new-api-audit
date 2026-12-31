@@ -15,15 +15,44 @@ type ResponsesAuditAnswer struct {
 	answerBytes          int
 	answerParts          map[[2]int]*responsesAuditPart
 	answerTruncated      bool
+	webSocket            bool
+	toolsOnly            bool
 }
 
 type responsesAuditPart struct {
 	strings.Builder
+	toolLabel string
 	truncated bool
 }
 
 func NewResponsesAuditAnswer(byteLimit, partLimit int) *ResponsesAuditAnswer {
 	return &ResponsesAuditAnswer{byteLimit: byteLimit, partLimit: partLimit, answerParts: make(map[[2]int]*responsesAuditPart)}
+}
+
+// A Codex turn can produce just a tool invocation. SSE already has a separate
+// fallback for non-message content, so only WS captures opt in here.
+func NewResponsesWSAuditAnswer(byteLimit, partLimit int) *ResponsesAuditAnswer {
+	a := NewResponsesAuditAnswer(byteLimit, partLimit)
+	a.webSocket = true
+	return a
+}
+
+func replayResponsesWSAnswer(frames ojson.Result) string {
+	if !frames.IsArray() {
+		return ""
+	}
+	// The retained frames already bound both the input bytes and item count.
+	answer := NewResponsesWSAuditAnswer(len(frames.Raw), len(frames.Raw))
+	frames.ForEach(func(_, frame ojson.Result) bool {
+		event := frame.Get("body")
+		if !event.IsObject() {
+			event = ojson.Get(frame.Get("text").Str, "@this")
+		}
+		answer.ObserveEvent(event.Get("type").Str, event)
+		return true
+	})
+	text, _ := answer.Text()
+	return text
 }
 
 func (a *ResponsesAuditAnswer) ObserveEvent(eventType string, root ojson.Result) {
@@ -42,6 +71,17 @@ func (a *ResponsesAuditAnswer) ObserveEvent(eventType string, root ojson.Result)
 		}
 	case "response.output_item.done":
 		a.answerItem(int(root.Get("output_index").Int()), root.Get("item"))
+	case "response.output_item.added":
+		item := root.Get("item")
+		if typ := item.Get("type").Str; typ == "custom_tool_call" || typ == "function_call" {
+			a.answerItem(int(root.Get("output_index").Int()), item)
+		}
+	case "response.custom_tool_call_input.delta", "response.function_call_arguments.delta":
+		a.toolInput(int(root.Get("output_index").Int()), root.Get("name").Str, root.Get("delta"), false)
+	case "response.custom_tool_call_input.done":
+		a.toolInput(int(root.Get("output_index").Int()), root.Get("name").Str, root.Get("input"), true)
+	case "response.function_call_arguments.done":
+		a.toolInput(int(root.Get("output_index").Int()), root.Get("name").Str, root.Get("arguments"), true)
 	case "response.completed", "response.done", "response.incomplete", "response.failed", "response.cancelled", "response.canceled":
 		a.observeResponse(root.Get("response"))
 	}
@@ -55,10 +95,22 @@ func (a *ResponsesAuditAnswer) observeResponse(response ojson.Result) {
 			return true
 		})
 	}
+	if a.webSocket && (a.toolsOnly || len(a.answerParts) == 0) {
+		// Some compatible WS providers return only a flat final answer.
+		a.answerText([2]int{}, response.Get("output_text"), true)
+	}
 }
 
 func (a *ResponsesAuditAnswer) answerItem(index int, item ojson.Result) {
-	if item.Get("type").Str != "message" {
+	switch item.Get("type").Str {
+	case "custom_tool_call":
+		a.toolInput(index, item.Get("name").Str, item.Get("input"), true)
+		return
+	case "function_call":
+		a.toolInput(index, item.Get("name").Str, item.Get("arguments"), true)
+		return
+	case "message":
+	default:
 		return
 	}
 	content := item.Get("content")
@@ -76,6 +128,29 @@ func (a *ResponsesAuditAnswer) answerText(key [2]int, text ojson.Result, snapsho
 	if text.Type != ojson.String || text.Str == "" {
 		return
 	}
+	// The first real answer supersedes any tool calls, including their
+	// truncation flags. Tool input must never consume the answer's budget.
+	if a.toolsOnly {
+		clear(a.answerParts)
+		a.toolsOnly = false
+		a.answerTruncated = false
+		a.answerBytes = 0
+	}
+	a.writePart(key, "", text.Str, snapshot)
+}
+
+func (a *ResponsesAuditAnswer) toolInput(index int, name string, input ojson.Result, snapshot bool) {
+	if !a.webSocket || (!a.toolsOnly && len(a.answerParts) != 0) {
+		return
+	}
+	if name == "" && input.Str == "" {
+		return
+	}
+	a.toolsOnly = true
+	a.writePart([2]int{index, 0}, name, input.Str, snapshot)
+}
+
+func (a *ResponsesAuditAnswer) writePart(key [2]int, name, value string, snapshot bool) {
 	part := a.answerParts[key]
 	if part == nil {
 		if len(a.answerParts) >= a.partLimit || a.answerBytes >= a.byteLimit {
@@ -85,14 +160,22 @@ func (a *ResponsesAuditAnswer) answerText(key [2]int, text ojson.Result, snapsho
 		part = &responsesAuditPart{}
 		a.answerParts[key] = part
 	}
-	if snapshot {
+	if snapshot && value != "" {
 		a.answerBytes -= part.Len()
 		part.Reset()
 		part.truncated = false
-	} else if part.truncated {
+	}
+	if name != "" && part.toolLabel == "" {
+		if len(name)+3 <= a.byteLimit-a.answerBytes {
+			part.toolLabel = "[" + name + "]\n"
+			a.answerBytes += len(part.toolLabel)
+		} else {
+			a.answerTruncated = true
+		}
+	}
+	if value == "" || part.truncated {
 		return
 	}
-	value := text.Str
 	if limit := a.byteLimit - a.answerBytes; len(value) > limit {
 		for limit > 0 && !utf8.RuneStart(value[limit]) {
 			limit--
@@ -110,7 +193,7 @@ func (a *ResponsesAuditAnswer) Text() (string, bool) {
 		if part.truncated {
 			a.answerTruncated = true
 		}
-		if part.Len() > 0 {
+		if part.Len() > 0 || part.toolLabel != "" {
 			positions = append(positions, pos)
 		}
 	}
@@ -123,7 +206,7 @@ func (a *ResponsesAuditAnswer) Text() (string, bool) {
 	parts := make([]string, 0, len(positions))
 	for _, pos := range positions {
 		part := a.answerParts[pos]
-		parts = append(parts, part.String())
+		parts = append(parts, part.toolLabel+part.String())
 	}
 	answer := strings.Join(parts, "\n\n")
 	if len(answer) > a.byteLimit {

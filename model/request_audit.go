@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/tidwall/gjson"
 	"gorm.io/gorm"
@@ -262,6 +263,14 @@ func ExtractAggregatedTextFromResponsePayload(raw string) string {
 	if strings.TrimSpace(raw) == "" {
 		return ""
 	}
+	if ojson.Get(raw, "body_kind").Str == "websocket" {
+		if text := ojson.Get(raw, "aggregated_text").Str; text != "" {
+			return text
+		}
+		// Older WS captures kept both the original text and a decoded body,
+		// but left tool-only answers empty. Read each frame exactly once.
+		return replayResponsesWSAnswer(ojson.Get(raw, "frames"))
+	}
 	value, err := common.DecodeJsonValue(strings.NewReader(raw))
 	payload, ok := value.(map[string]any)
 	if err != nil || !ok {
@@ -272,6 +281,11 @@ func ExtractAggregatedTextFromResponsePayload(raw string) string {
 
 func AttachRequestAuditAggregatedTextPreview(payload map[string]any) {
 	if len(payload) == 0 {
+		return
+	}
+	// A live recorder has already examined every frame, including ones
+	// beyond the capture limit. Avoid serializing empty turns a second time.
+	if payload["body_kind"] == "websocket" && payload["aggregated_text"] == "" {
 		return
 	}
 	preview := buildRequestAuditAggregatedTextPreview(ExtractAggregatedTextFromAuditPayload(payload))
@@ -368,10 +382,11 @@ func GetAggregatedTextsByRequestIDs(requestIDs []string) (map[string]string, err
 
 	var audits []struct {
 		RequestID             string  `gorm:"column:request_id"`
+		RouteGroup            string  `gorm:"column:route_group"`
 		AggregatedTextPreview *string `gorm:"column:aggregated_text_preview"`
 	}
 	if err := requestAuditDB().Model(&RequestAudit{}).
-		Select("request_id, aggregated_text_preview").
+		Select("request_id, route_group, aggregated_text_preview").
 		Where("request_id IN ?", uniqueIDs).
 		Find(&audits).Error; err != nil {
 		return nil, err
@@ -384,7 +399,8 @@ func GetAggregatedTextsByRequestIDs(requestIDs []string) (map[string]string, err
 			continue
 		}
 		result[audit.RequestID] = *audit.AggregatedTextPreview
-		if hasLegacyReasoningSummaryPrefix(*audit.AggregatedTextPreview) {
+		if hasLegacyReasoningSummaryPrefix(*audit.AggregatedTextPreview) ||
+			(audit.RouteGroup == "responses_websocket" && *audit.AggregatedTextPreview == "") {
 			legacyRequestIDs = append(legacyRequestIDs, audit.RequestID)
 		}
 	}
@@ -392,20 +408,25 @@ func GetAggregatedTextsByRequestIDs(requestIDs []string) (map[string]string, err
 		return result, nil
 	}
 
-	var legacyAudits []struct {
-		RequestID       string              `gorm:"column:request_id"`
-		ResponsePayload RequestAuditPayload `gorm:"column:response_payload"`
-	}
-	if err := requestAuditDB().Model(&RequestAudit{}).
+	// Tool-only turns can account for most of a page. Decode one legacy
+	// payload at a time instead of retaining every uncompressed frame set.
+	rows, err := requestAuditDB().Model(&RequestAudit{}).
 		Select("request_id, response_payload").
 		Where("request_id IN ?", legacyRequestIDs).
-		Find(&legacyAudits).Error; err != nil {
+		Rows()
+	if err != nil {
 		return nil, err
 	}
-	for _, audit := range legacyAudits {
-		result[audit.RequestID] = extractRequestAuditAggregatedTextPreview(string(audit.ResponsePayload), result[audit.RequestID])
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var payload RequestAuditPayload
+		if err := rows.Scan(&id, &payload); err != nil {
+			return nil, err
+		}
+		result[id] = strings.Clone(extractRequestAuditAggregatedTextPreview(string(payload), result[id]))
 	}
-	return result, nil
+	return result, rows.Err()
 }
 
 func GetRequestLogsByRequestID(requestID string) ([]*Log, error) {

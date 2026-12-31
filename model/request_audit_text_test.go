@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -38,6 +39,65 @@ data: {"delta":" 正","output_index":1}`
 	}
 	payload := map[string]any{"body_kind": "json", "body_text": document}
 	assert.Equal(t, " 正文！\n", ExtractAggregatedTextFromAuditPayload(payload))
+}
+
+func TestResponsesWSAuditReplaysToolTurns(t *testing.T) {
+	const start = `{"type":"response.output_item.added","output_index":1,"item":{"type":"custom_tool_call","name":"exec","input":""}}`
+	const first = `{"type":"response.custom_tool_call_input.delta","output_index":1,"delta":"get"}`
+	const second = `{"type":"response.custom_tool_call_input.delta","output_index":1,"delta":"(1)\n"}`
+	const done = `{"type":"response.custom_tool_call_input.done","output_index":1,"input":"get(1)\n"}`
+	const item = `{"type":"response.output_item.done","output_index":1,"item":{"type":"custom_tool_call","name":"exec","input":"get(1)\n"}}`
+	const completed = `{"type":"response.completed","response":{"reasoning":{"summary":"detailed"},"output":[{"type":"reasoning","encrypted_content":"opaque"},{"type":"custom_tool_call","name":"exec","input":"get(1)\n"}]}}`
+	const other = `{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","name":"lookup","arguments":"{\"id\":1}"}}`
+	const text = `{"type":"response.output_text.delta","output_index":2,"delta":"正文"}`
+	for _, tc := range []struct {
+		name   string
+		events []string
+		want   string
+	}{
+		{"Codex repeated snapshots", []string{start, first, second, done, item, completed}, "[exec]\nget(1)\n"},
+		{"only terminal snapshot", []string{completed}, "[exec]\nget(1)\n"},
+		{"only input fragments", []string{start, first, second}, "[exec]\nget(1)\n"},
+		{"parallel calls in output order", []string{start, first, other, second}, "[lookup]\n{\"id\":1}\n\n[exec]\nget(1)\n"},
+		{"function fragments and replacement", []string{
+			`{"type":"response.function_call_arguments.delta","delta":"partial"}`,
+			`{"type":"response.function_call_arguments.done","name":"lookup","arguments":"{}"}`,
+		}, "[lookup]\n{}"},
+		{"message wins regardless of order", []string{start, first, text, item, completed}, "正文"},
+		{"flat answer wins over tools", []string{item, `{"type":"response.completed","response":{"output_text":"正文"}}`}, "正文"},
+		{"no request or configuration echo", []string{
+			`{"type":"response.create","input":[{"type":"custom_tool_call_output","output":"client input"}]}`,
+			`{"type":"response.completed","response":{"reasoning":{"summary":"detailed"},"tools":[{"name":"exec"}],"output":[{"type":"reasoning","encrypted_content":"opaque"}]}}`,
+		}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var frames []any
+			for i, event := range tc.events {
+				frame := map[string]any{"text": event}
+				if i%2 == 0 {
+					body, err := common.DecodeJsonValue(strings.NewReader(event))
+					require.NoError(t, err)
+					frame["body"] = body
+				}
+				frames = append(frames, frame)
+			}
+			payload := map[string]any{"body_kind": "websocket", "aggregated_text": "", "frames": frames}
+			raw, err := common.Marshal(payload)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, ExtractAggregatedTextFromResponsePayload(string(raw)))
+			assert.Equal(t, tc.want, ExtractAggregatedTextFromAuditPayload(payload))
+		})
+	}
+
+	// A truncated tool call must not leave the first text part without room.
+	live := NewResponsesWSAuditAnswer(9, 1)
+	for _, event := range []string{start, first, second, text, item} {
+		frame := ojson.Get(event, "@this")
+		live.ObserveEvent(frame.Get("type").Str, frame)
+	}
+	got, truncated := live.Text()
+	assert.Equal(t, "正文", got)
+	assert.False(t, truncated)
 }
 
 func TestExtractAggregatedTextFromResponsePayload_PrefersCompletedEventContent(t *testing.T) {
